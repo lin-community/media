@@ -23,7 +23,7 @@
 
 ```toml
 [dependencies]
-media = { pkg = "lin-community/media", version = ">=0.1.0" }
+media = { pkg = "lin-community/media", version = ">=0.1.1" }
 ```
 
 ## 快速上手
@@ -59,25 +59,25 @@ fun RoundTrip() -> Unit ! media.MediaError {
 }
 ```
 
-## 性能基线（Performance Baselines）
+## 性能基线（`0.1.0` → `0.1.1`）
 
-实测环境：`Lin 0.21.3`（`aarch64-macos`，`samples=5, warmup=50ms, time=200ms`，空闲单队列串行采集）。
+实测环境：`Lin 0.21.3`（`aarch64-macos`，`samples=5, warmup=50ms, time=200ms`，单队列串行采集）。
 
-| 基准测试 | 负载 | 中位数 | 吞吐量 | Allocs/op |
-| :--- | :--- | :---: | :---: | :---: |
-| `BenchYuv420pToRgba1080p` | `1920x1080` YUV420p → RGBA8888 | `27.4 ms`（`±18.5%`） | `288.7 MB/s` | `0 B / 0` |
-| `BenchRgbaToYuv420p1080p` | `1920x1080` RGBA8888 → YUV420p | `25.9 ms`（`±11.7%`） | `305.5 MB/s` | `0 B / 0` |
-| `BenchResizeRgba1080pTo720p` | `1920x1080` → `1280x720` 双线性缩放 | `40.7 ms`（`±3.9%`） | `86.3 MB/s` | `0 B / 0` |
-| `BenchMp4Demux1000Packets` | 1000 包合成 MP4 完整解复用 | `2.0 ms`（`±0.9%`） | `12.9 MB/s` | `241.7 KB / 2082` |
+| 基准测试 | 负载 | `0.1.0` 中位数（吞吐量） | `0.1.1` 中位数（吞吐量） | 提速比 | Allocs/op |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| `BenchYuv420pToRgba1080p` | `1920x1080` YUV420p → RGBA8888 | `27.4 ms`（`288.7 MB/s`） | `9.0 ms`（`±4.3%`，`883.3 MB/s`） | **3.04×** | `0 B / 0` |
+| `BenchRgbaToYuv420p1080p` | `1920x1080` RGBA8888 → YUV420p | `25.9 ms`（`305.5 MB/s`） | `5.9 ms`（`±1.2%`，`1.30 GB/s`） | **4.39×** | `0 B / 0` |
+| `BenchResizeRgba1080pTo720p` | `1920x1080` → `1280x720` 双线性缩放 | `40.7 ms`（`86.3 MB/s`） | `10.7 ms`（`±1.5%`，`329.2 MB/s`） | **3.80×** | `0 B / 0` |
+| `BenchMp4Demux1000Packets` | 1000 包合成 MP4 完整解复用 | `2.0 ms`（`12.9 MB/s`） | `1.8 ms`（`±3.5%`，`13.9 MB/s`） | **1.11×** | `241.7 KB / 2082` |
 
-> **瓶颈说明**：3 个像素内核均保持 **0 堆分配/op**（`0 B / 0`）。当前 `aarch64-macos` 上纯 Lin `0.21.3` 的标量字节↔`F32` lane 抽取/回写限制了 1080p 吞吐，暂低于 x86_64 AVX2 参考软目标；`BenchMp4Demux1000Packets` 已达到 `<= 2.0 ms` 参考目标。
+> **优化说明（`0.1.1`）**：非 `x86_64` 目标（`color_simd_other.lin` / `filter_ops_other.lin`）将逐像素 `F32x4.New` 打包/解包替换为 BT.601 定点 2×2 色度共享整数内核（`YUV420p`/`NV12 → RGBA` Q8 有符号 `c`，单遍 `RGBA → YUV420p` Q16/Q18）以及 `32.32` 增量定点 + 10-bit 双通道 `I64` SWAR 双线性缩放，实现 **3.04×–4.39×** 提速并保持 **0 堆分配/op**（非对齐宽高与 1080p 边界对拍 BT.601 浮点参考均满足 `max |Δ| <= 1`、`PSNR >= 48 dB`）。
 
 ## 已知限制（Known Limitations）
 
 - 不包含 H.264 / H.265 / VP8 / VP9 / AV1 软件编解码器；如需转码请搭配 `ffmpeg`。
 - 不支持 CENC / Widevine / FairPlay DRM 解密（遇之返回 `MediaErrorKind.UnsupportedFeature`）。
 - 色彩空间转换默认固定 BT.601 limited-range（`RGBA8888`，straight alpha）。
-- `x86_64` 使用 `AVX2`（`F32x8`/`U8x32`）/ `SSE4.2` / 标量三档分派；ARM64 与 WASM32 使用 `F32x4`/`U8x16`，其余目标回退标量路径。
+- `x86_64` 使用 `AVX2`（`F32x8`/`U8x32`）/ `SSE4.2` / 标量三档分派；非 `x86_64` 目标（`aarch64`、`wasm32` 等）使用定点 2×2 色度共享整数色彩内核、`32.32` + 10-bit `I64` SWAR 双线性缩放与 `U8x16` SIMD 行拷贝。
 
 ## 许可证
 

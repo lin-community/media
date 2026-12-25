@@ -23,7 +23,7 @@ Add `media` to `lin.toml` (requires Lin `>= 0.21.3`):
 
 ```toml
 [dependencies]
-media = { pkg = "lin-community/media", version = ">=0.1.0" }
+media = { pkg = "lin-community/media", version = ">=0.1.1" }
 ```
 
 ## Quick Start
@@ -59,25 +59,25 @@ fun RoundTrip() -> Unit ! media.MediaError {
 }
 ```
 
-## Performance Baselines
+## Performance Baselines (`0.1.0` → `0.1.1`)
 
-Measured on `Lin 0.21.3` (`aarch64-macos`, `samples=5, warmup=50ms, time=200ms`, idle serial queue).
+Measured on `Lin 0.21.3` (`aarch64-macos`, `samples=5, warmup=50ms, time=200ms`, serial queue).
 
-| Benchmark | Workload | Median | Throughput | Allocs/op |
-| :--- | :--- | :---: | :---: | :---: |
-| `BenchYuv420pToRgba1080p` | `1920x1080` YUV420p → RGBA8888 | `27.4 ms` (`±18.5%`) | `288.7 MB/s` | `0 B / 0` |
-| `BenchRgbaToYuv420p1080p` | `1920x1080` RGBA8888 → YUV420p | `25.9 ms` (`±11.7%`) | `305.5 MB/s` | `0 B / 0` |
-| `BenchResizeRgba1080pTo720p` | `1920x1080` → `1280x720` bilinear resize | `40.7 ms` (`±3.9%`) | `86.3 MB/s` | `0 B / 0` |
-| `BenchMp4Demux1000Packets` | 1000-packet synthetic MP4 demux | `2.0 ms` (`±0.9%`) | `12.9 MB/s` | `241.7 KB / 2082` |
+| Benchmark | Workload | `0.1.0` Median (Throughput) | `0.1.1` Median (Throughput) | Speedup | Allocs/op |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| `BenchYuv420pToRgba1080p` | `1920x1080` YUV420p → RGBA8888 | `27.4 ms` (`288.7 MB/s`) | `9.0 ms` (`±4.3%`, `883.3 MB/s`) | **3.04×** | `0 B / 0` |
+| `BenchRgbaToYuv420p1080p` | `1920x1080` RGBA8888 → YUV420p | `25.9 ms` (`305.5 MB/s`) | `5.9 ms` (`±1.2%`, `1.30 GB/s`) | **4.39×** | `0 B / 0` |
+| `BenchResizeRgba1080pTo720p` | `1920x1080` → `1280x720` bilinear resize | `40.7 ms` (`86.3 MB/s`) | `10.7 ms` (`±1.5%`, `329.2 MB/s`) | **3.80×** | `0 B / 0` |
+| `BenchMp4Demux1000Packets` | 1000-packet synthetic MP4 demux | `2.0 ms` (`12.9 MB/s`) | `1.8 ms` (`±3.5%`, `13.9 MB/s`) | **1.11×** | `241.7 KB / 2082` |
 
-> **Bottleneck note**: All 3 pixel kernels run with **0 heap allocations/op** (`0 B / 0`). On `aarch64-macos`, scalar byte-to-`F32` lane pack/unpack in pure Lin `0.21.3` limits 1080p throughput below the x86_64 AVX2 soft targets; `BenchMp4Demux1000Packets` hits the `<= 2.0 ms` target.
+> **Optimization note (`0.1.1`)**: On non-`x86_64` targets (`color_simd_other.lin` / `filter_ops_other.lin`), replacing per-pixel `F32x4.New` pack/unpack with BT.601 fixed-point 2×2 chroma-sharing integer kernels (`YUV420p`/`NV12 → RGBA` Q8 signed `c`, single-pass `RGBA → YUV420p` Q16/Q18) and `32.32` incremental fixed-point + 10-bit dual-channel `I64` SWAR bilinear resize yields **3.04×–4.39×** speedups with **0 heap allocations/op** (`max |Δ| <= 1`, `PSNR >= 48 dB` vs BT.601 float reference across non-aligned dimensions and 1080p edge cases).
 
 ## Known Limitations
 
 - Does not include software encoders or decoders for H.264 / H.265 / VP8 / VP9 / AV1; pair with `ffmpeg` for compressed video transcoding.
 - CENC / Widevine / FairPlay DRM decryption is unsupported (`MediaErrorKind.UnsupportedFeature`).
 - Color conversions default to BT.601 limited-range (`RGBA8888`, straight alpha).
-- `x86_64` uses 3-tier `AVX2` (`F32x8`/`U8x32`) / `SSE4.2` / scalar dispatch; ARM64 and WASM32 use `F32x4`/`U8x16` with scalar fallback on other targets.
+- `x86_64` uses 3-tier `AVX2` (`F32x8`/`U8x32`) / `SSE4.2` / scalar dispatch; non-`x86_64` targets (`aarch64`, `wasm32`, etc.) use fixed-point 2×2 chroma-sharing integer color kernels, `32.32` + 10-bit `I64` SWAR bilinear resize, and `U8x16` SIMD row copy.
 
 ## License
 

@@ -1,0 +1,460 @@
+@file:When(BuildTarget.IS_TEST)
+
+import core.math
+import std.testing
+
+fun ComputeMaxDiffAndPsnr(a: Slice[U8], b: Slice[U8], label: String, t: ^testing.Test) {
+	t.Equal(a.Len(), b.Len())
+	if a.Len() == 0 {
+		return
+	}
+	var maxDiff: I64 = 0
+	var sqErr: I64 = 0
+	var i: I64 = 0
+	for i < a.Len() {
+		let d = AbsDiffU8(a[i], b[i])
+		if d > maxDiff {
+			maxDiff = d
+		}
+		sqErr += d * d
+		i += 1
+	}
+	if maxDiff > 1 {
+		t.Assert(false, "${label}: max |Δ| = ${maxDiff} > 1")
+		return
+	}
+	if sqErr > 0 {
+		let mse = sqErr as F64 / a.Len() as F64
+		let psnr = 10.0 * math.Log10(255.0 * 255.0 / mse)
+		t.Assert(psnr >= 48.0, "${label}: PSNR = ${psnr} dB < 48 dB")
+	}
+}
+
+fun ComputeMaxDiffAndPsnrStride(
+	a: Slice[U8],
+	b: Slice[U8],
+	rowBytes: I64,
+	rows: I64,
+	stride: I64,
+	label: String,
+	t: ^testing.Test
+) {
+	var maxDiff: I64 = 0
+	var sqErr: I64 = 0
+	var total: I64 = 0
+	var y: I64 = 0
+	for y < rows {
+		let base = y * stride
+		var x: I64 = 0
+		for x < rowBytes {
+			let d = AbsDiffU8(a[base + x], b[base + x])
+			if d > maxDiff {
+				maxDiff = d
+			}
+			sqErr += d * d
+			total += 1
+			x += 1
+		}
+		y += 1
+	}
+	if maxDiff > 1 {
+		t.Assert(false, "${label}: max |Δ| = ${maxDiff} > 1")
+		return
+	}
+	if sqErr > 0 && total > 0 {
+		let mse = sqErr as F64 / total as F64
+		let psnr = 10.0 * math.Log10(255.0 * 255.0 / mse)
+		t.Assert(psnr >= 48.0, "${label}: PSNR = ${psnr} dB < 48 dB")
+	}
+}
+
+@Test
+fun TestOptDiffNonAlignedDimsAndPsnr(t: ^testing.Test) {
+	let dims: List[I64] = [2, 4, 6, 8, 10, 14, 16, 18, 34, 128]
+	var rng: U64 = 0xCAFEBABE00112233u64
+	var idx: I64 = 0
+	for idx < 200 {
+		let w = dims[idx % dims.Len()]
+		let h = dims[(idx / dims.Len() + idx * 3) % dims.Len()]
+		let hClamped = if h > 34 { 18 } else { h }
+		let halfW = w / 2
+		let halfH = hClamped / 2
+		// Exercise unaligned (odd) strides as well as aligned strides.
+		let padY = idx % 5
+		let padU = idx % 3
+		let padV = (idx + 1) % 3
+		let padDst = idx % 7
+		let sY = w + padY
+		let sU = halfW + padU
+		let sV = halfW + padV
+		let sUv = w + padU * 2 + idx % 2
+		let sDst = w * 4 + padDst
+
+		let yPlane = AllocZeroBytes(sY * hClamped)
+		let uPlane = AllocZeroBytes(sU * halfH)
+		let vPlane = AllocZeroBytes(sV * halfH)
+		let uvPlane = AllocZeroBytes(sUv * halfH)
+		var i: I64 = 0
+		for i < yPlane.Len() {
+			// Bias first 20 cases to out-of-range luma (Y < 16 and Y > 235) and extremes.
+			if idx < 20 {
+				let k = i % 6
+				yPlane[i] = if k == 0 {
+					0u8
+				} else if k == 1 {
+					15u8
+				} else if k == 2 {
+					16u8
+				} else if k == 3 {
+					235u8
+				} else if k == 4 {
+					255u8
+				} else {
+					(LcgNext(var rng) >> 56u64) as U8
+				}
+			} else {
+				yPlane[i] = (LcgNext(var rng) >> 56u64) as U8
+			}
+			i += 1
+		}
+		i = 0
+		for i < uPlane.Len() {
+			uPlane[i] = if idx < 20 && i % 4 == 0 {
+				0u8
+			} else if idx < 20 && i % 4 == 1 {
+				255u8
+			} else {
+				(LcgNext(var rng) >> 56u64) as U8
+			}
+			i += 1
+		}
+		i = 0
+		for i < vPlane.Len() {
+			vPlane[i] = if idx < 20 && i % 4 == 0 {
+				255u8
+			} else if idx < 20 && i % 4 == 1 {
+				0u8
+			} else {
+				(LcgNext(var rng) >> 56u64) as U8
+			}
+			i += 1
+		}
+		var cy: I64 = 0
+		for cy < halfH {
+			var cx: I64 = 0
+			for cx < halfW {
+				uvPlane[cy * sUv + cx * 2] = uPlane[cy * sU + cx]
+				uvPlane[cy * sUv + cx * 2 + 1] = vPlane[cy * sV + cx]
+				cx += 1
+			}
+			cy += 1
+		}
+
+		// 1. YUV420p -> RGBA
+		var gotRgba = AllocZeroBytes(sDst * hClamped)
+		var refRgba = AllocZeroBytes(sDst * hClamped)
+		match Yuv420pToRgbaInto(
+			yPlane.AsSlice(),
+			uPlane.AsSlice(),
+			vPlane.AsSlice(),
+			w,
+			hClamped,
+			sY,
+			sU,
+			sV,
+			var gotRgba,
+			sDst
+		) {
+			.Ok(_) => {}
+			.Err(e) => {
+				t.Assert(false, e.ToString())
+				return
+			}
+		}
+		ScalarYuv420pToRgbaRef(
+			yPlane.AsSlice(),
+			uPlane.AsSlice(),
+			vPlane.AsSlice(),
+			w,
+			hClamped,
+			sY,
+			sU,
+			sV,
+			var refRgba,
+			sDst
+		)
+		ComputeMaxDiffAndPsnrStride(
+			gotRgba.AsSlice(),
+			refRgba.AsSlice(),
+			w * 4,
+			hClamped,
+			sDst,
+			"yuv2rgba idx=${idx} ${w}x${hClamped}",
+			t
+		)
+
+		// 2. NV12 -> RGBA
+		var gotNv = AllocZeroBytes(sDst * hClamped)
+		var refNv = AllocZeroBytes(sDst * hClamped)
+		match Nv12ToRgbaInto(yPlane.AsSlice(), uvPlane.AsSlice(), w, hClamped, sY, sUv, var gotNv, sDst) {
+			.Ok(_) => {}
+			.Err(e) => {
+				t.Assert(false, e.ToString())
+				return
+			}
+		}
+		ScalarNv12ToRgbaRef(yPlane.AsSlice(), uvPlane.AsSlice(), w, hClamped, sY, sUv, var refNv, sDst)
+		ComputeMaxDiffAndPsnrStride(
+			gotNv.AsSlice(),
+			refNv.AsSlice(),
+			w * 4,
+			hClamped,
+			sDst,
+			"nv12rgba idx=${idx} ${w}x${hClamped}",
+			t
+		)
+
+		// 3. RGBA -> YUV420p
+		var gotY = AllocZeroBytes(sY * hClamped)
+		var gotU = AllocZeroBytes(sU * halfH)
+		var gotV = AllocZeroBytes(sV * halfH)
+		var refY = AllocZeroBytes(sY * hClamped)
+		var refU = AllocZeroBytes(sU * halfH)
+		var refV = AllocZeroBytes(sV * halfH)
+		match RgbaToYuv420pInto(refRgba.AsSlice(), w, hClamped, sDst, var gotY, var gotU, var gotV, sY, sU, sV) {
+			.Ok(_) => {}
+			.Err(e) => {
+				t.Assert(false, e.ToString())
+				return
+			}
+		}
+		ScalarRgbaToYuv420pRef(refRgba.AsSlice(), w, hClamped, sDst, var refY, var refU, var refV, sY, sU, sV)
+		ComputeMaxDiffAndPsnrStride(
+			gotY.AsSlice(),
+			refY.AsSlice(),
+			w,
+			hClamped,
+			sY,
+			"rgba2yuv Y idx=${idx} ${w}x${hClamped}",
+			t
+		)
+		ComputeMaxDiffAndPsnrStride(
+			gotU.AsSlice(),
+			refU.AsSlice(),
+			halfW,
+			halfH,
+			sU,
+			"rgba2yuv U idx=${idx} ${w}x${hClamped}",
+			t
+		)
+		ComputeMaxDiffAndPsnrStride(
+			gotV.AsSlice(),
+			refV.AsSlice(),
+			halfW,
+			halfH,
+			sV,
+			"rgba2yuv V idx=${idx} ${w}x${hClamped}",
+			t
+		)
+
+		// 4. ResizeRgbaBilinearInto (mix of downscale, upscale, and 1xN / Nx1 edges)
+		let dstW = if idx == 0 {
+			1
+		} else if idx == 1 {
+			w + 5
+		} else {
+			dims[(idx * 5 + 1) % dims.Len()]
+		}
+		let dstH = if idx == 2 {
+			1
+		} else {
+			let d = dims[(idx * 7 + 3) % dims.Len()]
+			if d > 34 { 17 } else { d }
+		}
+		let dstRsStride = dstW * 4 + padDst
+		var gotRs = AllocZeroBytes(dstRsStride * dstH)
+		var refRs = AllocZeroBytes(dstRsStride * dstH)
+		match ResizeRgbaBilinearInto(refRgba.AsSlice(), w, hClamped, sDst, var gotRs, dstW, dstH, dstRsStride) {
+			.Ok(_) => {}
+			.Err(e) => {
+				t.Assert(false, e.ToString())
+				return
+			}
+		}
+		ScalarResizeBilinearRef(refRgba.AsSlice(), w, hClamped, sDst, var refRs, dstW, dstH, dstRsStride)
+		ComputeMaxDiffAndPsnrStride(
+			gotRs.AsSlice(),
+			refRs.AsSlice(),
+			dstW * 4,
+			dstH,
+			dstRsStride,
+			"resize idx=${idx} ${w}x${hClamped}->${dstW}x${dstH}",
+			t
+		)
+		idx += 1
+	}
+}
+
+@Test
+fun TestOptDiff1080pEdgeCases(t: ^testing.Test) {
+	let w: I64 = 1920
+	let h: I64 = 1080
+	let halfW = w / 2
+	let halfH = h / 2
+	let yPlane = AllocZeroBytes(w * h)
+	let uPlane = AllocZeroBytes(halfW * halfH)
+	let vPlane = AllocZeroBytes(halfW * halfH)
+	let uvPlane = AllocZeroBytes(w * halfH)
+
+	// Sharp checkerboard + Y < 16 / Y > 235 extreme corners to catch coordinate drift and clamp bugs.
+	var y: I64 = 0
+	for y < h {
+		let row = y * w
+		var x: I64 = 0
+		for x < w {
+			let v = if (x + y & 1) == 0 {
+				(x * 255 / (w - 1)) as U8
+			} else {
+				(255 - y * 255 / (h - 1)) as U8
+			}
+			yPlane[row + x] = v
+			x += 1
+		}
+		y += 1
+	}
+	var cy: I64 = 0
+	for cy < halfH {
+		let row = cy * halfW
+		let uvRow = cy * w
+		var cx: I64 = 0
+		for cx < halfW {
+			let u = (cx * 255 / (halfW - 1)) as U8
+			let v = (255 - cy * 255 / (halfH - 1)) as U8
+			uPlane[row + cx] = u
+			vPlane[row + cx] = v
+			uvPlane[uvRow + cx * 2] = u
+			uvPlane[uvRow + cx * 2 + 1] = v
+			cx += 1
+		}
+		cy += 1
+	}
+
+	var gotRgba = AllocZeroBytes(w * h * 4)
+	var refRgba = AllocZeroBytes(w * h * 4)
+	match Yuv420pToRgbaInto(yPlane.AsSlice(), uPlane.AsSlice(), vPlane.AsSlice(), w, h, w, halfW, halfW, var gotRgba, w * 4) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	ScalarYuv420pToRgbaRef(
+		yPlane.AsSlice(),
+		uPlane.AsSlice(),
+		vPlane.AsSlice(),
+		w,
+		h,
+		w,
+		halfW,
+		halfW,
+		var refRgba,
+		w * 4
+	)
+	ComputeMaxDiffAndPsnr(gotRgba.AsSlice(), refRgba.AsSlice(), "1080p yuv2rgba", t)
+
+	var gotNv = AllocZeroBytes(w * h * 4)
+	match Nv12ToRgbaInto(yPlane.AsSlice(), uvPlane.AsSlice(), w, h, w, w, var gotNv, w * 4) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	ComputeMaxDiffAndPsnr(gotNv.AsSlice(), refRgba.AsSlice(), "1080p nv12rgba", t)
+
+	var gotY = AllocZeroBytes(w * h)
+	var gotU = AllocZeroBytes(halfW * halfH)
+	var gotV = AllocZeroBytes(halfW * halfH)
+	var refY = AllocZeroBytes(w * h)
+	var refU = AllocZeroBytes(halfW * halfH)
+	var refV = AllocZeroBytes(halfW * halfH)
+	match RgbaToYuv420pInto(refRgba.AsSlice(), w, h, w * 4, var gotY, var gotU, var gotV, w, halfW, halfW) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	ScalarRgbaToYuv420pRef(refRgba.AsSlice(), w, h, w * 4, var refY, var refU, var refV, w, halfW, halfW)
+	ComputeMaxDiffAndPsnr(gotY.AsSlice(), refY.AsSlice(), "1080p rgba2yuv Y", t)
+	ComputeMaxDiffAndPsnr(gotU.AsSlice(), refU.AsSlice(), "1080p rgba2yuv U", t)
+	ComputeMaxDiffAndPsnr(gotV.AsSlice(), refV.AsSlice(), "1080p rgba2yuv V", t)
+
+	let dw: I64 = 1280
+	let dh: I64 = 720
+	var gotRs = AllocZeroBytes(dw * dh * 4)
+	var refRs = AllocZeroBytes(dw * dh * 4)
+	match ResizeRgbaBilinearInto(refRgba.AsSlice(), w, h, w * 4, var gotRs, dw, dh, dw * 4) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	ScalarResizeBilinearRef(refRgba.AsSlice(), w, h, w * 4, var refRs, dw, dh, dw * 4)
+	ComputeMaxDiffAndPsnr(gotRs.AsSlice(), refRs.AsSlice(), "1080p->720p resize", t)
+}
+
+@When(BuildTarget.ARCH != .X86_64)
+@Test
+fun TestOptDiffOddKernelTails(t: ^testing.Test) {
+	// Exercise odd-row and odd-column tails directly on the non-x86_64 fixed-point kernels.
+	let w: I64 = 15
+	let h: I64 = 13
+	let uvW: I64 = (w + 1) / 2
+	let uvH: I64 = (h + 1) / 2
+	let yPlane = AllocZeroBytes(w * h)
+	let uPlane = AllocZeroBytes(uvW * uvH)
+	let vPlane = AllocZeroBytes(uvW * uvH)
+	let uvPlane = AllocZeroBytes(uvW * 2 * uvH)
+	var i: I64 = 0
+	for i < yPlane.Len() {
+		yPlane[i] = (i * 37 & 0xFF) as U8
+		i += 1
+	}
+	var cy: I64 = 0
+	for cy < uvH {
+		var cx: I64 = 0
+		for cx < uvW {
+			let u = (cy * 41 + cx * 29 & 0xFF) as U8
+			let v = (cy * 17 + cx * 53 + 90 & 0xFF) as U8
+			uPlane[cy * uvW + cx] = u
+			vPlane[cy * uvW + cx] = v
+			uvPlane[cy * uvW * 2 + cx * 2] = u
+			uvPlane[cy * uvW * 2 + cx * 2 + 1] = v
+			cx += 1
+		}
+		cy += 1
+	}
+	var gotRgba = AllocZeroBytes(w * h * 4)
+	var refRgba = AllocZeroBytes(w * h * 4)
+	Yuv420pToRgbaKernel(yPlane.AsSlice(), uPlane.AsSlice(), vPlane.AsSlice(), w, h, w, uvW, uvW, var gotRgba, w * 4)
+	ScalarYuv420pToRgbaRef(yPlane.AsSlice(), uPlane.AsSlice(), vPlane.AsSlice(), w, h, w, uvW, uvW, var refRgba, w * 4)
+	ComputeMaxDiffAndPsnr(gotRgba.AsSlice(), refRgba.AsSlice(), "odd 15x13 yuv2rgba", t)
+
+	var gotNv = AllocZeroBytes(w * h * 4)
+	Nv12ToRgbaKernel(yPlane.AsSlice(), uvPlane.AsSlice(), w, h, w, uvW * 2, var gotNv, w * 4)
+	ComputeMaxDiffAndPsnr(gotNv.AsSlice(), refRgba.AsSlice(), "odd 15x13 nv12rgba", t)
+
+	var gotY = AllocZeroBytes(w * h)
+	var gotU = AllocZeroBytes(uvW * uvH)
+	var gotV = AllocZeroBytes(uvW * uvH)
+	var refY = AllocZeroBytes(w * h)
+	var refU = AllocZeroBytes(uvW * uvH)
+	var refV = AllocZeroBytes(uvW * uvH)
+	RgbaToYuv420pKernel(refRgba.AsSlice(), w, h, w * 4, var gotY, var gotU, var gotV, w, uvW, uvW)
+	ScalarRgbaToYuv420pRef(refRgba.AsSlice(), w, h, w * 4, var refY, var refU, var refV, w, uvW, uvW)
+	ComputeMaxDiffAndPsnr(gotY.AsSlice(), refY.AsSlice(), "odd 15x13 rgba2yuv Y", t)
+	ComputeMaxDiffAndPsnrStride(gotU.AsSlice(), refU.AsSlice(), w / 2, h / 2, uvW, "odd 15x13 rgba2yuv U", t)
+	ComputeMaxDiffAndPsnrStride(gotV.AsSlice(), refV.AsSlice(), w / 2, h / 2, uvW, "odd 15x13 rgba2yuv V", t)
+}
