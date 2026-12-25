@@ -1,0 +1,441 @@
+//! ISOBMFF / MP4 box header and sample-table parsers.
+
+struct Mp4BoxFrame {
+	endOff: I64
+	isTrak: Bool
+}
+
+struct Mp4TrackBuild {
+	id: I32
+	kind: MediaTrackKind
+	codecTag: String
+	timescale: I64
+	duration: I64
+	width: I64
+	height: I64
+	sampleRate: I64
+	channels: I64
+	extraData: List[U8]
+	sttsCounts: List[I64]
+	sttsDeltas: List[I64]
+	cttsCounts: List[I64]
+	cttsOffsets: List[I64]
+	stscFirstChunk: List[I64]
+	stscPerChunk: List[I64]
+	defaultSampleSize: I64
+	sampleCount: I64
+	sampleSizes: List[I64]
+	chunkOffsets: List[I64]
+	syncSamples: List[I64]
+	hasStss: Bool
+}
+
+struct Mp4PacketRef {
+	trackId: I32
+	dataOff: I64
+	dataLen: I64
+	pts: I64
+	dts: I64
+	duration: I64
+	keyframe: Bool
+}
+
+struct Mp4ParseResult {
+	tracks: List[MediaTrack]
+	packets: List[Mp4PacketRef]
+}
+
+fun NewMp4TrackBuild() -> Mp4TrackBuild {
+	Mp4TrackBuild{
+		id: 0
+		kind: .Data
+		codecTag: "data"
+		timescale: 1000
+		duration: 0
+		width: 0
+		height: 0
+		sampleRate: 0
+		channels: 0
+		extraData: []
+		sttsCounts: []
+		sttsDeltas: []
+		cttsCounts: []
+		cttsOffsets: []
+		stscFirstChunk: []
+		stscPerChunk: []
+		defaultSampleSize: 0
+		sampleCount: 0
+		sampleSizes: []
+		chunkOffsets: []
+		syncSamples: []
+		hasStss: false
+	}
+}
+
+fun IsMp4ContainerBox(t0: U8, t1: U8, t2: U8, t3: U8) -> Bool {
+	// moov, trak, mdia, minf, stbl, edts, dinf, moof, traf, mvex, udta
+	if t0 == 0x6Du8 && t1 == 0x6Fu8 && t2 == 0x6Fu8 && (t3 == 0x76u8 || t3 == 0x66u8) {
+		return true
+	}
+	if t0 == 0x74u8 && t1 == 0x72u8 && t2 == 0x61u8 && (t3 == 0x6Bu8 || t3 == 0x66u8) {
+		return true
+	}
+	if t0 == 0x6Du8 && t1 == 0x64u8 && t2 == 0x69u8 && t3 == 0x61u8 {
+		return true
+	}
+	if t0 == 0x6Du8 && t1 == 0x69u8 && t2 == 0x6Eu8 && t3 == 0x66u8 {
+		return true
+	}
+	if t0 == 0x73u8 && t1 == 0x74u8 && t2 == 0x62u8 && t3 == 0x6Cu8 {
+		return true
+	}
+	if t0 == 0x65u8 && t1 == 0x64u8 && t2 == 0x74u8 && t3 == 0x73u8 {
+		return true
+	}
+	if t0 == 0x64u8 && t1 == 0x69u8 && t2 == 0x6Eu8 && t3 == 0x66u8 {
+		return true
+	}
+	if t0 == 0x6Du8 && t1 == 0x76u8 && t2 == 0x65u8 && t3 == 0x78u8 {
+		return true
+	}
+	if t0 == 0x75u8 && t1 == 0x64u8 && t2 == 0x74u8 && t3 == 0x61u8 {
+		return true
+	}
+	false
+}
+
+fun ReadMp4BoxHeader(data: Slice[U8], off: I64, limitEnd: I64) -> struct(I64, I64, I64) ! MediaError {
+	if limitEnd - off < 8 {
+		return .Err(ErrAt(.Truncated, "MP4 box header truncated", off))
+	}
+	let size32 = ReadU32BE(data, off)
+	var headerSize: I64 = 8
+	var boxSize: I64 = size32
+	if size32 == 0 {
+		boxSize = limitEnd - off
+	} else if size32 == 1 {
+		if limitEnd - off < 16 {
+			return .Err(ErrAt(.Truncated, "MP4 largesize box truncated", off))
+		}
+		headerSize = 16
+		let u64sz = ReadU64BE(data, off + 8)
+		if u64sz < 16u64 {
+			return .Err(ErrAt(.InvalidFormat, "MP4 largesize smaller than header", off))
+		}
+		if u64sz > 9223372036854775807u64 {
+			return .Err(ErrAt(.LimitExceeded, "MP4 largesize overflows I64", off))
+		}
+		boxSize = u64sz as I64
+	} else if size32 < 8 {
+		return .Err(ErrAt(.InvalidFormat, "MP4 box size smaller than 8 bytes", off))
+	}
+	if boxSize < headerSize || boxSize > limitEnd - off {
+		return .Err(ErrAt(.InvalidFormat, "MP4 box size exceeds container boundary", off))
+	}
+	.Ok(.(off + headerSize, off + boxSize, headerSize))
+}
+
+fun ParseMp4Tkhd(data: Slice[U8], start: I64, end: I64, var tb: Mp4TrackBuild) -> Unit ! MediaError {
+	let len = end - start
+	if len < 4 {
+		return .Err(ErrAt(.Truncated, "MP4 tkhd truncated", start))
+	}
+	let version = data[start] as I64
+	if version == 0 {
+		if len < 84 {
+			return .Err(ErrAt(.Truncated, "MP4 tkhd v0 truncated", start))
+		}
+		tb.id = ReadU32BE(data, start + 12) as I32
+		let wFixed = ReadU32BE(data, start + 76)
+		let hFixed = ReadU32BE(data, start + 80)
+		tb.width = wFixed >> 16
+		tb.height = hFixed >> 16
+	} else if version == 1 {
+		if len < 96 {
+			return .Err(ErrAt(.Truncated, "MP4 tkhd v1 truncated", start))
+		}
+		tb.id = ReadU32BE(data, start + 20) as I32
+		tb.width = ReadU32BE(data, start + 88) >> 16
+		tb.height = ReadU32BE(data, start + 92) >> 16
+	} else {
+		return .Err(ErrAt(.UnsupportedFeature, "unsupported tkhd version", start))
+	}
+	.Ok(.())
+}
+
+fun ParseMp4Mdhd(data: Slice[U8], start: I64, end: I64, var tb: Mp4TrackBuild) -> Unit ! MediaError {
+	let len = end - start
+	if len < 4 {
+		return .Err(ErrAt(.Truncated, "MP4 mdhd truncated", start))
+	}
+	let version = data[start] as I64
+	if version == 0 {
+		if len < 20 {
+			return .Err(ErrAt(.Truncated, "MP4 mdhd v0 truncated", start))
+		}
+		let ts = ReadU32BE(data, start + 12)
+		if ts > 0 {
+			tb.timescale = ts
+		}
+		tb.duration = ReadU32BE(data, start + 16)
+	} else if version == 1 {
+		if len < 32 {
+			return .Err(ErrAt(.Truncated, "MP4 mdhd v1 truncated", start))
+		}
+		let ts = ReadU32BE(data, start + 20)
+		if ts > 0 {
+			tb.timescale = ts
+		}
+		let dur = ReadU64BE(data, start + 24)
+		if dur <= 9223372036854775807u64 {
+			tb.duration = dur as I64
+		}
+	}
+	.Ok(.())
+}
+
+fun ParseMp4Hdlr(data: Slice[U8], start: I64, end: I64, var tb: Mp4TrackBuild) {
+	if end - start < 12 {
+		return
+	}
+	let off = start + 8
+	if MatchFourCC(data, off, 0x76u8, 0x69u8, 0x64u8, 0x65u8) {
+		tb.kind = .Video
+	} else if MatchFourCC(data, off, 0x73u8, 0x6Fu8, 0x75u8, 0x6Eu8) {
+		tb.kind = .Audio
+	} else if MatchFourCC(data, off, 0x73u8, 0x75u8, 0x62u8, 0x74u8) ||
+			MatchFourCC(data, off, 0x74u8, 0x65u8, 0x78u8, 0x74u8) {
+		tb.kind = .Subtitle
+	} else {
+		tb.kind = .Data
+	}
+}
+
+fun ParseMp4Stsd(data: Slice[U8], start: I64, end: I64, var tb: Mp4TrackBuild) -> Unit ! MediaError {
+	if end - start < 8 {
+		return .Err(ErrAt(.Truncated, "MP4 stsd truncated", start))
+	}
+	let entryCount = ReadU32BE(data, start + 4)
+	if entryCount == 0 {
+		return .Ok(.())
+	}
+	let eOff = start + 8
+	if end - eOff < 8 {
+		return .Err(ErrAt(.Truncated, "MP4 stsd entry truncated", eOff))
+	}
+	let eSize = ReadU32BE(data, eOff)
+	if eSize < 8 || eSize > end - eOff {
+		return .Err(ErrAt(.InvalidFormat, "MP4 stsd entry size out of bounds", eOff))
+	}
+	tb.codecTag = ReadFourCC(data, eOff + 4)
+	let eEnd = eOff + eSize
+	match tb.kind {
+		.Video => {
+			if eEnd - eOff >= 36 {
+				let w = ReadU16BE(data, eOff + 32)
+				let h = ReadU16BE(data, eOff + 34)
+				if w > 0 {
+					tb.width = w
+				}
+				if h > 0 {
+					tb.height = h
+				}
+			}
+			if eEnd - eOff > 86 {
+				tb.extraData = CloneBytes(data[eOff + 86..eEnd])
+			}
+		}
+		.Audio => {
+			if eEnd - eOff >= 36 {
+				let ch = ReadU16BE(data, eOff + 24)
+				let sr = ReadU32BE(data, eOff + 32) >> 16
+				if ch > 0 {
+					tb.channels = ch
+				}
+				if sr > 0 {
+					tb.sampleRate = sr
+				}
+			}
+		}
+		_ => {}
+	}
+	.Ok(.())
+}
+
+fun ParseMp4Stts(
+	data: Slice[U8],
+	start: I64,
+	end: I64,
+	limits: MediaLimits,
+	var tb: Mp4TrackBuild
+) -> Unit ! MediaError {
+	if end - start < 8 {
+		return .Err(ErrAt(.Truncated, "MP4 stts truncated", start))
+	}
+	let count = ReadU32BE(data, start + 4)
+	if count > (end - start - 8) / 8 {
+		return .Err(ErrAt(.Truncated, "MP4 stts entries exceed box size", start))
+	}
+	if count > limits.maxPackets {
+		return .Err(ErrAt(.LimitExceeded, "MP4 stts entry count exceeds maxPackets", start))
+	}
+	var i: I64 = 0
+	for i < count {
+		let o = start + 8 + i * 8
+		tb.sttsCounts.Push(ReadU32BE(data, o))
+		tb.sttsDeltas.Push(ReadU32BE(data, o + 4))
+		i += 1
+	}
+	.Ok(.())
+}
+
+fun ParseMp4Ctts(
+	data: Slice[U8],
+	start: I64,
+	end: I64,
+	limits: MediaLimits,
+	var tb: Mp4TrackBuild
+) -> Unit ! MediaError {
+	if end - start < 8 {
+		return .Err(ErrAt(.Truncated, "MP4 ctts truncated", start))
+	}
+	let version = data[start] as I64
+	let count = ReadU32BE(data, start + 4)
+	if count > (end - start - 8) / 8 {
+		return .Err(ErrAt(.Truncated, "MP4 ctts entries exceed box size", start))
+	}
+	if count > limits.maxPackets {
+		return .Err(ErrAt(.LimitExceeded, "MP4 ctts entry count exceeds maxPackets", start))
+	}
+	var i: I64 = 0
+	for i < count {
+		let o = start + 8 + i * 8
+		tb.cttsCounts.Push(ReadU32BE(data, o))
+		if version == 1 {
+			tb.cttsOffsets.Push(ReadI32BE(data, o + 4))
+		} else {
+			tb.cttsOffsets.Push(ReadU32BE(data, o + 4))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+fun ParseMp4Stsc(
+	data: Slice[U8],
+	start: I64,
+	end: I64,
+	limits: MediaLimits,
+	var tb: Mp4TrackBuild
+) -> Unit ! MediaError {
+	if end - start < 8 {
+		return .Err(ErrAt(.Truncated, "MP4 stsc truncated", start))
+	}
+	let count = ReadU32BE(data, start + 4)
+	if count > (end - start - 8) / 12 {
+		return .Err(ErrAt(.Truncated, "MP4 stsc entries exceed box size", start))
+	}
+	if count > limits.maxPackets {
+		return .Err(ErrAt(.LimitExceeded, "MP4 stsc entry count exceeds maxPackets", start))
+	}
+	var i: I64 = 0
+	for i < count {
+		let o = start + 8 + i * 12
+		tb.stscFirstChunk.Push(ReadU32BE(data, o))
+		tb.stscPerChunk.Push(ReadU32BE(data, o + 4))
+		i += 1
+	}
+	.Ok(.())
+}
+
+fun ParseMp4Stsz(
+	data: Slice[U8],
+	start: I64,
+	end: I64,
+	limits: MediaLimits,
+	var tb: Mp4TrackBuild
+) -> Unit ! MediaError {
+	if end - start < 12 {
+		return .Err(ErrAt(.Truncated, "MP4 stsz truncated", start))
+	}
+	let sampleSize = ReadU32BE(data, start + 4)
+	let sampleCount = ReadU32BE(data, start + 8)
+	if sampleCount > limits.maxPackets {
+		return .Err(ErrAt(.LimitExceeded, "MP4 stsz sampleCount exceeds maxPackets", start))
+	}
+	tb.defaultSampleSize = sampleSize
+	tb.sampleCount = sampleCount
+	if sampleSize == 0 {
+		if sampleCount > (end - start - 12) / 4 {
+			return .Err(ErrAt(.Truncated, "MP4 stsz entries exceed box size", start))
+		}
+		var i: I64 = 0
+		for i < sampleCount {
+			tb.sampleSizes.Push(ReadU32BE(data, start + 12 + i * 4))
+			i += 1
+		}
+	}
+	.Ok(.())
+}
+
+fun ParseMp4Stco(
+	data: Slice[U8],
+	start: I64,
+	end: I64,
+	is64: Bool,
+	limits: MediaLimits,
+	var tb: Mp4TrackBuild
+) -> Unit ! MediaError {
+	if end - start < 8 {
+		return .Err(ErrAt(.Truncated, "MP4 stco/co64 truncated", start))
+	}
+	let count = ReadU32BE(data, start + 4)
+	let entrySize: I64 = if is64 { 8 } else { 4 }
+	if count > (end - start - 8) / entrySize {
+		return .Err(ErrAt(.Truncated, "MP4 chunk offset entries exceed box size", start))
+	}
+	if count > limits.maxPackets {
+		return .Err(ErrAt(.LimitExceeded, "MP4 chunk offset count exceeds maxPackets", start))
+	}
+	var i: I64 = 0
+	for i < count {
+		let o = start + 8 + i * entrySize
+		if is64 {
+			let v = ReadU64BE(data, o)
+			if v > 9223372036854775807u64 {
+				return .Err(ErrAt(.InvalidFormat, "MP4 co64 offset overflows I64", o))
+			}
+			tb.chunkOffsets.Push(v as I64)
+		} else {
+			tb.chunkOffsets.Push(ReadU32BE(data, o))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+fun ParseMp4Stss(
+	data: Slice[U8],
+	start: I64,
+	end: I64,
+	limits: MediaLimits,
+	var tb: Mp4TrackBuild
+) -> Unit ! MediaError {
+	if end - start < 8 {
+		return .Err(ErrAt(.Truncated, "MP4 stss truncated", start))
+	}
+	let count = ReadU32BE(data, start + 4)
+	if count > (end - start - 8) / 4 {
+		return .Err(ErrAt(.Truncated, "MP4 stss entries exceed box size", start))
+	}
+	if count > limits.maxPackets {
+		return .Err(ErrAt(.LimitExceeded, "MP4 stss entry count exceeds maxPackets", start))
+	}
+	tb.hasStss = true
+	var i: I64 = 0
+	for i < count {
+		tb.syncSamples.Push(ReadU32BE(data, start + 8 + i * 4))
+		i += 1
+	}
+	.Ok(.())
+}

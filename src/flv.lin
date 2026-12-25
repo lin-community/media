@@ -1,0 +1,201 @@
+//! FLV (Flash Video) container demuxer and muxer.
+//!
+//! Supports Audio (tag 8), Video (tag 9), and ScriptData (tag 18) tags with 32-bit extended
+//! timestamps and H.264/AAC codec header inspection.
+
+struct FlvParseResult {
+	tracks: List[MediaTrack]
+	packets: List[MediaPacket]
+}
+
+fun ParseFlv(data: Slice[U8], limits: MediaLimits) -> FlvParseResult ! MediaError {
+	let n = data.Len()
+	if n < 13 {
+		return .Err(ErrNew(.Truncated, "FLV stream shorter than header + PreviousTagSize0"))
+	}
+	if data[0] != 0x46u8 || data[1] != 0x4Cu8 || data[2] != 0x56u8 || data[3] != 0x01u8 {
+		return .Err(ErrNew(.InvalidFormat, "invalid FLV signature"))
+	}
+	let dataOffset = ReadU32BE(data, 5)
+	if dataOffset < 9 || dataOffset > n - 4 {
+		return .Err(ErrAt(.InvalidFormat, "invalid FLV DataOffset", 5))
+	}
+	let flags = data[4] as I64
+	let hasAudioHeader = (flags & 0x04) != 0
+	let hasVideoHeader = (flags & 0x01) != 0
+
+	var off = dataOffset + 4 // skip PreviousTagSize0
+	var videoSeen = false
+	var audioSeen = false
+	var scriptSeen = false
+	let packets: List[MediaPacket] = []
+
+	for off < n {
+		if n - off < 11 {
+			return .Err(ErrAt(.Truncated, "FLV tag header truncated", off))
+		}
+		let tagType = data[off] as I64
+		let dataSize = ReadU24BE(data, off + 1)
+		let tsLow = ReadU24BE(data, off + 4)
+		let tsExt = data[off + 7] as I64
+		let ts = tsLow | (tsExt << 24)
+		if dataSize > limits.maxPacketBytes {
+			return .Err(ErrAt(.LimitExceeded, "FLV tag DataSize exceeds maxPacketBytes", off))
+		}
+		if dataSize > n - off - 11 {
+			return .Err(ErrAt(.Truncated, "FLV tag payload truncated", off))
+		}
+		let pStart = off + 11
+		let pEnd = pStart + dataSize
+		if n - pEnd < 4 {
+			return .Err(ErrAt(.Truncated, "FLV PreviousTagSize missing", pEnd))
+		}
+
+		var tid: I32 = 3
+		var kf = true
+		var cts: I64 = 0
+		if tagType == 9 {
+			tid = 1
+			videoSeen = true
+			if dataSize >= 1 {
+				let frameType = (data[pStart] as I64) >> 4
+				kf = frameType == 1
+				let codecId = (data[pStart] as I64) & 0x0F
+				if codecId == 7 && dataSize >= 5 {
+					let rawCts = ReadU24BE(data, pStart + 2)
+					cts = if rawCts >= 8388608 {
+						rawCts - 16777216
+					} else {
+						rawCts
+					}
+				}
+			}
+		} else if tagType == 8 {
+			tid = 2
+			audioSeen = true
+			kf = true
+		} else if tagType == 18 {
+			tid = 3
+			scriptSeen = true
+			kf = true
+		} else {
+			return .Err(ErrAt(.InvalidFormat, "unknown FLV tag type", off))
+		}
+		if packets.Len() >= limits.maxPackets {
+			return .Err(ErrAt(.LimitExceeded, "FLV tag count exceeds maxPackets", off))
+		}
+		packets.Push(MediaPacket{
+			trackId: tid
+			pts: ts + cts
+			dts: ts
+			duration: 0
+			keyframe: kf
+			data: CloneBytes(data[pStart..pEnd])
+		})
+		off = pEnd + 4
+	}
+
+	let tracks: List[MediaTrack] = []
+	if hasVideoHeader || videoSeen {
+		if tracks.Len() >= limits.maxTracks {
+			return .Err(ErrNew(.LimitExceeded, "FLV track count exceeds maxTracks"))
+		}
+		tracks.Push(MediaTrack{
+			id: 1
+			kind: .Video
+			codecTag: "avc1"
+			timebaseNum: 1
+			timebaseDen: 1000
+		})
+	}
+	if hasAudioHeader || audioSeen {
+		if tracks.Len() >= limits.maxTracks {
+			return .Err(ErrNew(.LimitExceeded, "FLV track count exceeds maxTracks"))
+		}
+		tracks.Push(MediaTrack{
+			id: 2
+			kind: .Audio
+			codecTag: "mp4a"
+			timebaseNum: 1
+			timebaseDen: 1000
+		})
+	}
+	if scriptSeen {
+		if tracks.Len() >= limits.maxTracks {
+			return .Err(ErrNew(.LimitExceeded, "FLV track count exceeds maxTracks"))
+		}
+		tracks.Push(MediaTrack{
+			id: 3
+			kind: .Data
+			codecTag: "amf0"
+			timebaseNum: 1
+			timebaseDen: 1000
+		})
+	}
+	.Ok(FlvParseResult{ tracks: tracks; packets: packets })
+}
+
+fun MuxFlv(tracks: List[MediaTrack], packets: List[MediaPacket], limits: MediaLimits) -> List[U8] ! MediaError {
+	var hasAudio = false
+	var hasVideo = false
+	var i: I64 = 0
+	for i < tracks.Len() {
+		match tracks[i].kind {
+			.Video => hasVideo = true
+			.Audio => hasAudio = true
+			_ => {}
+		}
+		i += 1
+	}
+	var out: List[U8] = List[U8].WithCapacity(64 + packets.Len() * 32)
+	// Header: "FLV", version 1, flags, DataOffset = 9, PreviousTagSize0 = 0.
+	out.Push(0x46u8)
+	out.Push(0x4Cu8)
+	out.Push(0x56u8)
+	out.Push(0x01u8)
+	var flags: I64 = 0
+	if hasAudio {
+		flags = flags | 0x04
+	}
+	if hasVideo {
+		flags = flags | 0x01
+	}
+	out.Push(flags as U8)
+	PushU32BE(var out, 9)
+	PushU32BE(var out, 0)
+
+	i = 0
+	for i < packets.Len() {
+		let pkt = packets[i]
+		let sz = pkt.data.Len()
+		if sz > 16777215 || sz > limits.maxPacketBytes {
+			return .Err(ErrNew(.LimitExceeded, "FLV packet exceeds 24-bit tag size limit"))
+		}
+		var tagType: I64 = 18
+		var tIdx: I64 = 0
+		for tIdx < tracks.Len() {
+			if tracks[tIdx].id == pkt.trackId {
+				tagType = match tracks[tIdx].kind {
+					.Video => 9
+					.Audio => 8
+					_ => 18
+				}
+				break
+			}
+			tIdx += 1
+		}
+		let dts = if pkt.dts >= 0 { pkt.dts } else { 0 }
+		out.Push(tagType as U8)
+		PushU24BE(var out, sz)
+		PushU24BE(var out, dts & 0xFFFFFF)
+		out.Push(((dts >> 24) & 0xFF) as U8)
+		PushU24BE(var out, 0) // StreamID = 0
+		out.AppendSlice(pkt.data.AsSlice())
+		PushU32BE(var out, 11 + sz)
+		i += 1
+	}
+	if out.Len() > limits.maxInputBytes {
+		return .Err(ErrNew(.LimitExceeded, "FLV output exceeds maxInputBytes"))
+	}
+	.Ok(out)
+}

@@ -1,0 +1,84 @@
+# media
+
+面向 [Lin](https://github.com/linlang-dev/lin) `>= 0.21.3` 的纯 Lin、零 C 依赖、Sans-IO 多媒体容器解复用/复用与 SIMD 像素滤镜库。
+
+## 特性
+
+- **6 大容器解复用与复用往返**：
+  - **MP4 / ISOBMFF**（`ftyp`、`moov`、`trak`、`mdia`、`minf`、`stbl`、`co64`、`stss`、`ctts`、`mdat`）
+  - **WebM / Matroska (EBML)**（VINT `1..=8`、`Segment`、`Tracks`、`Cluster`、`SimpleBlock`）
+  - **FLV**（Audio / Video / ScriptData Tag、32 位扩展时间戳、AVC CTS）
+  - **MPEG-TS**（188 字节 `0x47` 同步锁、PAT/PMT/PES、连续性计数）
+  - **GIF87a / GIF89a**（12 位 LZW 编解码、GCE 延时、Netscape 2.0 循环）
+  - **APNG**（`acTL`、`fcTL`、`IDAT`、`fdAT`，CRC-32 校验）
+- **BT.601 limited-range 色彩转换与像素滤镜**（按 `@file:When(BuildTarget.ARCH == .X86_64 / != .X86_64)` 拆文件隔离，避免 ARM64 栈压劣化）：
+  - `Yuv420pToRgbaInto`、`RgbaToYuv420pInto`、`Nv12ToRgbaInto`
+  - `ResizeRgbaBilinearInto`、`CropRgbaInto`、`OverlayRgbaInto`
+- **生态编解码桥（`bridge_codec.lin`）**：无缝对接 `image`、`audio`、`mp3`（`EncodeFramePng`、`EncodeFrameJpeg`、`DecodeImageToFrame`、`AudioBufferToWavPacket`、`Mp3TrackFromBytes`、`EncodeFramesToGif`、`EncodeFramesToApng`）。
+- **分配前安全预算（`MediaLimits`）**：防溢出维度/步长校验、显式栈嵌套深度上限、VINT 宽度校验、MPEG-TS 适配字段校验与 LZW 字典越界防御。
+
+## 安装
+
+在 `lin.toml` 中添加依赖（需要 Lin `>= 0.21.3`）：
+
+```toml
+[dependencies]
+media = { pkg = "lin-community/media", version = ">=0.1.0" }
+```
+
+## 快速上手
+
+```lin
+import media
+
+fun RoundTrip() -> Unit ! media.MediaError {
+	var mux = try media.Muxer.New(.Mp4)
+	let vid = try mux.AddTrack(media.MediaTrack{
+		id: 1
+		kind: .Video
+		codecTag: "avc1"
+		timebaseNum: 1
+		timebaseDen: 90000
+		width: 1280
+		height: 720
+	})
+	try mux.WritePacket(media.MediaPacket{
+		trackId: vid
+		pts: 0
+		dts: 0
+		duration: 3000
+		keyframe: true
+		data: [0x00u8, 0x00u8, 0x00u8, 0x01u8]
+	})
+	let bytes = try mux.Finish()
+
+	var dmx = try media.Demuxer.Open(bytes.AsSlice())
+	_ = dmx.Format()
+	_ = dmx.PacketCount()
+	.Ok(.())
+}
+```
+
+## 性能基线（Performance Baselines）
+
+实测环境：`Lin 0.21.3`（`aarch64-macos`，`samples=5, warmup=50ms, time=200ms`，空闲单队列串行采集）。
+
+| 基准测试 | 负载 | 中位数 | 吞吐量 | Allocs/op |
+| :--- | :--- | :---: | :---: | :---: |
+| `BenchYuv420pToRgba1080p` | `1920x1080` YUV420p → RGBA8888 | `27.4 ms`（`±18.5%`） | `288.7 MB/s` | `0 B / 0` |
+| `BenchRgbaToYuv420p1080p` | `1920x1080` RGBA8888 → YUV420p | `25.9 ms`（`±11.7%`） | `305.5 MB/s` | `0 B / 0` |
+| `BenchResizeRgba1080pTo720p` | `1920x1080` → `1280x720` 双线性缩放 | `40.7 ms`（`±3.9%`） | `86.3 MB/s` | `0 B / 0` |
+| `BenchMp4Demux1000Packets` | 1000 包合成 MP4 完整解复用 | `2.0 ms`（`±0.9%`） | `12.9 MB/s` | `241.7 KB / 2082` |
+
+> **瓶颈说明**：3 个像素内核均保持 **0 堆分配/op**（`0 B / 0`）。当前 `aarch64-macos` 上纯 Lin `0.21.3` 的标量字节↔`F32` lane 抽取/回写限制了 1080p 吞吐，暂低于 x86_64 AVX2 参考软目标；`BenchMp4Demux1000Packets` 已达到 `<= 2.0 ms` 参考目标。
+
+## 已知限制（Known Limitations）
+
+- 不包含 H.264 / H.265 / VP8 / VP9 / AV1 软件编解码器；如需转码请搭配 `ffmpeg`。
+- 不支持 CENC / Widevine / FairPlay DRM 解密（遇之返回 `MediaErrorKind.UnsupportedFeature`）。
+- 色彩空间转换默认固定 BT.601 limited-range（`RGBA8888`，straight alpha）。
+- `x86_64` 使用 `AVX2`（`F32x8`/`U8x32`）/ `SSE4.2` / 标量三档分派；ARM64 与 WASM32 使用 `F32x4`/`U8x16`，其余目标回退标量路径。
+
+## 许可证
+
+Apache-2.0

@@ -1,0 +1,202 @@
+//! BT.601 limited-range color-space conversion APIs (`YUV420p ↔ RGBA8888`, `NV12 → RGBA8888`).
+//!
+//! Architecture-specific SIMD hot loops live in `color_simd_x64.lin` and `color_simd_other.lin`
+//! (`@file:When(BuildTarget.ARCH == .X86_64 / != .X86_64)`) to avoid ARM64 register/stack-pressure
+//! regressions (`ISSUE-108`).
+
+/// Converts a BT.601 limited-range `YUV420p` image into `RGBA8888` (`alpha = 255`) inside `dst`.
+///
+/// `width` and `height` must be positive even integers. Strides and backing buffer lengths are
+/// validated with overflow checks before any write.
+pub fun Yuv420pToRgbaInto(
+	yPlane: Slice[U8],
+	uPlane: Slice[U8],
+	vPlane: Slice[U8],
+	width: I64,
+	height: I64,
+	strideY: I64,
+	strideU: I64,
+	strideV: I64,
+	var dst: List[U8],
+	dstStride: I64
+) -> Unit ! MediaError {
+	if width <= 0 || height <= 0 {
+		return .Err(ErrNew(.InvalidArgument, "Yuv420pToRgbaInto: dimensions must be positive"))
+	}
+	if (width & 1) != 0 || (height & 1) != 0 {
+		return .Err(ErrNew(.InvalidArgument, "Yuv420pToRgbaInto: dimensions must be even"))
+	}
+	let pixels = match CheckedMulPos(width, height) {
+		.Some(p) => p
+		.None => return .Err(ErrNew(.InvalidArgument, "Yuv420pToRgbaInto: dimension overflow"))
+	}
+	_ = pixels
+	let halfW = width / 2
+	let halfH = height / 2
+	let rowBytes = match CheckedMulPos(width, 4) {
+		.Some(r) => r
+		.None => return .Err(ErrNew(.InvalidArgument, "Yuv420pToRgbaInto: row byte overflow"))
+	}
+	if strideY < width || strideU < halfW || strideV < halfW || dstStride < rowBytes {
+		return .Err(ErrNew(.InvalidArgument, "Yuv420pToRgbaInto: stride too small"))
+	}
+	let needY = match CheckedSpanBytes(strideY, height, width) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	let needU = match CheckedSpanBytes(strideU, halfH, halfW) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	let needV = match CheckedSpanBytes(strideV, halfH, halfW) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	let needDst = match CheckedSpanBytes(dstStride, height, rowBytes) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	if yPlane.Len() < needY || uPlane.Len() < needU || vPlane.Len() < needV {
+		return .Err(ErrNew(.InvalidArgument, "Yuv420pToRgbaInto: source plane too short"))
+	}
+	if dst.Len() < needDst {
+		return .Err(ErrNew(.InvalidArgument, "Yuv420pToRgbaInto: destination buffer too short"))
+	}
+	Yuv420pToRgbaKernel(yPlane, uPlane, vPlane, width, height, strideY, strideU, strideV, var dst, dstStride)
+	.Ok(.())
+}
+
+/// Converts a compact or strided `RGBA8888` image into BT.601 limited-range `YUV420p` planes.
+///
+/// `width` and `height` must be positive even integers. Chroma is averaged over each 2x2 pixel block.
+pub fun RgbaToYuv420pInto(
+	srcRgba: Slice[U8],
+	width: I64,
+	height: I64,
+	srcStride: I64,
+	var dstY: List[U8],
+	var dstU: List[U8],
+	var dstV: List[U8],
+	strideY: I64,
+	strideU: I64,
+	strideV: I64
+) -> Unit ! MediaError {
+	if width <= 0 || height <= 0 {
+		return .Err(ErrNew(.InvalidArgument, "RgbaToYuv420pInto: dimensions must be positive"))
+	}
+	if (width & 1) != 0 || (height & 1) != 0 {
+		return .Err(ErrNew(.InvalidArgument, "RgbaToYuv420pInto: dimensions must be even"))
+	}
+	let rowBytes = match CheckedMulPos(width, 4) {
+		.Some(r) => r
+		.None => return .Err(ErrNew(.InvalidArgument, "RgbaToYuv420pInto: row byte overflow"))
+	}
+	let halfW = width / 2
+	let halfH = height / 2
+	if srcStride < rowBytes || strideY < width || strideU < halfW || strideV < halfW {
+		return .Err(ErrNew(.InvalidArgument, "RgbaToYuv420pInto: stride too small"))
+	}
+	let needSrc = match CheckedSpanBytes(srcStride, height, rowBytes) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	let needY = match CheckedSpanBytes(strideY, height, width) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	let needU = match CheckedSpanBytes(strideU, halfH, halfW) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	let needV = match CheckedSpanBytes(strideV, halfH, halfW) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	if srcRgba.Len() < needSrc {
+		return .Err(ErrNew(.InvalidArgument, "RgbaToYuv420pInto: source buffer too short"))
+	}
+	if dstY.Len() < needY || dstU.Len() < needU || dstV.Len() < needV {
+		return .Err(ErrNew(.InvalidArgument, "RgbaToYuv420pInto: destination plane too short"))
+	}
+	RgbaToYuv420pKernel(srcRgba, width, height, srcStride, var dstY, var dstU, var dstV, strideY, strideU, strideV)
+	.Ok(.())
+}
+
+/// Converts a BT.601 limited-range `NV12` image into `RGBA8888` (`alpha = 255`) inside `dst`.
+///
+/// `width` and `height` must be positive even integers. `uvPlane` stores interleaved `U, V` pairs.
+pub fun Nv12ToRgbaInto(
+	yPlane: Slice[U8],
+	uvPlane: Slice[U8],
+	width: I64,
+	height: I64,
+	strideY: I64,
+	strideUv: I64,
+	var dst: List[U8],
+	dstStride: I64
+) -> Unit ! MediaError {
+	if width <= 0 || height <= 0 {
+		return .Err(ErrNew(.InvalidArgument, "Nv12ToRgbaInto: dimensions must be positive"))
+	}
+	if (width & 1) != 0 || (height & 1) != 0 {
+		return .Err(ErrNew(.InvalidArgument, "Nv12ToRgbaInto: dimensions must be even"))
+	}
+	let rowBytes = match CheckedMulPos(width, 4) {
+		.Some(r) => r
+		.None => return .Err(ErrNew(.InvalidArgument, "Nv12ToRgbaInto: row byte overflow"))
+	}
+	let halfH = height / 2
+	if strideY < width || strideUv < width || dstStride < rowBytes {
+		return .Err(ErrNew(.InvalidArgument, "Nv12ToRgbaInto: stride too small"))
+	}
+	let needY = match CheckedSpanBytes(strideY, height, width) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	let needUv = match CheckedSpanBytes(strideUv, halfH, width) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	let needDst = match CheckedSpanBytes(dstStride, height, rowBytes) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	if yPlane.Len() < needY || uvPlane.Len() < needUv {
+		return .Err(ErrNew(.InvalidArgument, "Nv12ToRgbaInto: source plane too short"))
+	}
+	if dst.Len() < needDst {
+		return .Err(ErrNew(.InvalidArgument, "Nv12ToRgbaInto: destination buffer too short"))
+	}
+	Nv12ToRgbaKernel(yPlane, uvPlane, width, height, strideY, strideUv, var dst, dstStride)
+	.Ok(.())
+}
+
+/// Computes `stride * (rows - 1) + rowBytes` with overflow checking.
+fun CheckedSpanBytes(stride: I64, rows: I64, rowBytes: I64) -> I64 ! MediaError {
+	if rows <= 0 || rowBytes <= 0 || stride < rowBytes {
+		return .Err(ErrNew(.InvalidArgument, "invalid plane span"))
+	}
+	if rows == 1 {
+		return .Ok(rowBytes)
+	}
+	match CheckedMulPos(stride, rows - 1) {
+		.None => return .Err(ErrNew(.LimitExceeded, "plane span overflows I64"))
+		.Some(off) => {
+			if rowBytes > 9223372036854775807 - off {
+				return .Err(ErrNew(.LimitExceeded, "plane span overflows I64"))
+			}
+			.Ok(off + rowBytes)
+		}
+	}
+}
+
+@NoGC
+fun ClampU8F32(v: F32) -> U8 {
+	if v <= 0.0 as F32 {
+		return 0u8
+	}
+	if v >= 255.0 as F32 {
+		return 255u8
+	}
+	v as U8
+}

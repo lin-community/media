@@ -1,0 +1,265 @@
+//! ISOBMFF / MP4 streaming demuxer (`ftyp`, `moov`, `trak`, `mdia`, `minf`, `stbl`, `mdat`, `moof`, `traf`).
+//!
+//! Uses an explicit container stack (no recursion) enforcing `limits.maxBoxDepth` and overflow-safe bounds.
+
+fun BuildMp4Packets(
+	dataLen: I64,
+	tb: Mp4TrackBuild,
+	limits: MediaLimits,
+	var outPackets: List[Mp4PacketRef]
+) -> Unit ! MediaError {
+	if tb.sampleCount == 0 || tb.chunkOffsets.Len() == 0 {
+		return .Ok(.())
+	}
+	if outPackets.Len() + tb.sampleCount > limits.maxPackets {
+		return .Err(ErrNew(.LimitExceeded, "total MP4 samples exceed maxPackets"))
+	}
+	var sttsIdx: I64 = 0
+	var sttsRem: I64 = if tb.sttsCounts.Len() > 0 {
+		tb.sttsCounts[0]
+	} else {
+		0
+	}
+	var cttsIdx: I64 = 0
+	var cttsRem: I64 = if tb.cttsCounts.Len() > 0 {
+		tb.cttsCounts[0]
+	} else {
+		0
+	}
+	var stssIdx: I64 = 0
+	var stscIdx: I64 = 0
+	var chunkIdx: I64 = 0
+	var sampleInChunk: I64 = 0
+	var chunkCurOff: I64 = tb.chunkOffsets[0]
+	var curDts: I64 = 0
+	var s: I64 = 0
+	for s < tb.sampleCount {
+		let sz = if tb.defaultSampleSize > 0 {
+			tb.defaultSampleSize
+		} else {
+			tb.sampleSizes[s]
+		}
+		if sz > limits.maxPacketBytes {
+			return .Err(ErrAt(.LimitExceeded, "MP4 sample exceeds maxPacketBytes", chunkCurOff))
+		}
+		if chunkCurOff < 0 || sz < 0 || sz > dataLen - chunkCurOff {
+			return .Err(ErrAt(.Truncated, "MP4 sample extends past end of file", chunkCurOff))
+		}
+		var dur: I64 = 0
+		if sttsIdx < tb.sttsCounts.Len() {
+			for sttsRem == 0 && sttsIdx + 1 < tb.sttsCounts.Len() {
+				sttsIdx += 1
+				sttsRem = tb.sttsCounts[sttsIdx]
+			}
+			if sttsRem > 0 {
+				dur = tb.sttsDeltas[sttsIdx]
+				sttsRem -= 1
+			}
+		}
+		var ctsOff: I64 = 0
+		if cttsIdx < tb.cttsCounts.Len() {
+			for cttsRem == 0 && cttsIdx + 1 < tb.cttsCounts.Len() {
+				cttsIdx += 1
+				cttsRem = tb.cttsCounts[cttsIdx]
+			}
+			if cttsRem > 0 {
+				ctsOff = tb.cttsOffsets[cttsIdx]
+				cttsRem -= 1
+			}
+		}
+		var kf = true
+		if tb.hasStss {
+			let sampleNo = s + 1
+			for stssIdx < tb.syncSamples.Len() && tb.syncSamples[stssIdx] < sampleNo {
+				stssIdx += 1
+			}
+			kf = stssIdx < tb.syncSamples.Len() && tb.syncSamples[stssIdx] == sampleNo
+		}
+		outPackets.Push(Mp4PacketRef{
+			trackId: tb.id
+			dataOff: chunkCurOff
+			dataLen: sz
+			pts: curDts + ctsOff
+			dts: curDts
+			duration: dur
+			keyframe: kf
+		})
+		curDts += dur
+		chunkCurOff += sz
+		sampleInChunk += 1
+
+		var perChunk: I64 = 1
+		if stscIdx < tb.stscPerChunk.Len() {
+			perChunk = tb.stscPerChunk[stscIdx]
+			if perChunk <= 0 {
+				perChunk = 1
+			}
+		}
+		if sampleInChunk >= perChunk {
+			sampleInChunk = 0
+			chunkIdx += 1
+			let nextChunkNo = chunkIdx + 1
+			if stscIdx + 1 < tb.stscFirstChunk.Len() && nextChunkNo >= tb.stscFirstChunk[stscIdx + 1] {
+				stscIdx += 1
+			}
+			if chunkIdx < tb.chunkOffsets.Len() {
+				chunkCurOff = tb.chunkOffsets[chunkIdx]
+			} else if s + 1 < tb.sampleCount {
+				return .Err(ErrNew(.Truncated, "MP4 ran out of chunk offsets"))
+			}
+		}
+		s += 1
+	}
+	.Ok(.())
+}
+
+fun FinalizeMp4Track(tb: Mp4TrackBuild, var tracks: List[MediaTrack], limits: MediaLimits) -> Unit ! MediaError {
+	if tracks.Len() >= limits.maxTracks {
+		return .Err(ErrNew(.LimitExceeded, "MP4 track count exceeds maxTracks"))
+	}
+	tracks.Push(MediaTrack{
+		id: tb.id
+		kind: tb.kind
+		codecTag: tb.codecTag
+		timebaseNum: 1
+		timebaseDen: tb.timescale
+		width: tb.width
+		height: tb.height
+		sampleRate: tb.sampleRate
+		channels: tb.channels
+		durationTicks: tb.duration
+		extraData: tb.extraData
+	})
+	.Ok(.())
+}
+
+fun ParseMp4(data: Slice[U8], limits: MediaLimits) -> Mp4ParseResult ! MediaError {
+	let n = data.Len()
+	if n < 8 {
+		return .Err(ErrNew(.Truncated, "MP4 input shorter than 8 bytes"))
+	}
+	let stack: List[Mp4BoxFrame] = []
+	var tracks: List[MediaTrack] = []
+	var packets: List[Mp4PacketRef] = []
+	var curTrack = NewMp4TrackBuild()
+	var inTrak = false
+	var off: I64 = 0
+
+	for true {
+		var curEnd = n
+		if stack.Len() > 0 {
+			curEnd = stack[stack.Len() - 1].endOff
+		}
+		if off >= curEnd {
+			match stack.Pop() {
+				.None => break
+				.Some(frame) => {
+					if frame.isTrak && inTrak {
+						match FinalizeMp4Track(curTrack, var tracks, limits) {
+							.Ok(_) => {}
+							.Err(e) => return .Err(e)
+						}
+						match BuildMp4Packets(n, curTrack, limits, var packets) {
+							.Ok(_) => {}
+							.Err(e) => return .Err(e)
+						}
+						inTrak = false
+					}
+					off = frame.endOff
+					continue
+				}
+			}
+		}
+		let hdr = match ReadMp4BoxHeader(data, off, curEnd) {
+			.Ok(h) => h
+			.Err(e) => return .Err(e)
+		}
+		let payloadStart = hdr.0
+		let boxEnd = hdr.1
+		let t0 = data[off + 4]
+		let t1 = data[off + 5]
+		let t2 = data[off + 6]
+		let t3 = data[off + 7]
+
+		if IsMp4ContainerBox(t0, t1, t2, t3) {
+			if stack.Len() + 1 > limits.maxBoxDepth {
+				return .Err(ErrAt(.LimitExceeded, "MP4 box nesting depth exceeds maxBoxDepth", off))
+			}
+			let isTrak = t0 == 0x74u8 && t1 == 0x72u8 && t2 == 0x61u8 && t3 == 0x6Bu8
+			if isTrak {
+				curTrack = NewMp4TrackBuild()
+				inTrak = true
+			}
+			stack.Push(Mp4BoxFrame{ endOff: boxEnd; isTrak: isTrak })
+			off = payloadStart
+			continue
+		}
+
+		// Check DRM boxes (`pssh`/`sinf`/`encv`/`enca`) -> UnsupportedFeature.
+		if MatchFourCC(data, off + 4, 0x70u8, 0x73u8, 0x73u8, 0x68u8) ||
+				MatchFourCC(data, off + 4, 0x73u8, 0x69u8, 0x6Eu8, 0x66u8) {
+			return .Err(ErrAt(.UnsupportedFeature, "MP4 DRM/CENC encryption is not supported", off))
+		}
+
+		if inTrak {
+			if MatchFourCC(data, off + 4, 0x74u8, 0x6Bu8, 0x68u8, 0x64u8) {
+				match ParseMp4Tkhd(data, payloadStart, boxEnd, var curTrack) {
+					.Ok(_) => {}
+					.Err(e) => return .Err(e)
+				}
+			} else if MatchFourCC(data, off + 4, 0x6Du8, 0x64u8, 0x68u8, 0x64u8) {
+				match ParseMp4Mdhd(data, payloadStart, boxEnd, var curTrack) {
+					.Ok(_) => {}
+					.Err(e) => return .Err(e)
+				}
+			} else if MatchFourCC(data, off + 4, 0x68u8, 0x64u8, 0x6Cu8, 0x72u8) {
+				ParseMp4Hdlr(data, payloadStart, boxEnd, var curTrack)
+			} else if MatchFourCC(data, off + 4, 0x73u8, 0x74u8, 0x73u8, 0x64u8) {
+				match ParseMp4Stsd(data, payloadStart, boxEnd, var curTrack) {
+					.Ok(_) => {}
+					.Err(e) => return .Err(e)
+				}
+			} else if MatchFourCC(data, off + 4, 0x73u8, 0x74u8, 0x74u8, 0x73u8) {
+				match ParseMp4Stts(data, payloadStart, boxEnd, limits, var curTrack) {
+					.Ok(_) => {}
+					.Err(e) => return .Err(e)
+				}
+			} else if MatchFourCC(data, off + 4, 0x63u8, 0x74u8, 0x74u8, 0x73u8) {
+				match ParseMp4Ctts(data, payloadStart, boxEnd, limits, var curTrack) {
+					.Ok(_) => {}
+					.Err(e) => return .Err(e)
+				}
+			} else if MatchFourCC(data, off + 4, 0x73u8, 0x74u8, 0x73u8, 0x63u8) {
+				match ParseMp4Stsc(data, payloadStart, boxEnd, limits, var curTrack) {
+					.Ok(_) => {}
+					.Err(e) => return .Err(e)
+				}
+			} else if MatchFourCC(data, off + 4, 0x73u8, 0x74u8, 0x73u8, 0x7Au8) {
+				match ParseMp4Stsz(data, payloadStart, boxEnd, limits, var curTrack) {
+					.Ok(_) => {}
+					.Err(e) => return .Err(e)
+				}
+			} else if MatchFourCC(data, off + 4, 0x73u8, 0x74u8, 0x63u8, 0x6Fu8) {
+				match ParseMp4Stco(data, payloadStart, boxEnd, false, limits, var curTrack) {
+					.Ok(_) => {}
+					.Err(e) => return .Err(e)
+				}
+			} else if MatchFourCC(data, off + 4, 0x63u8, 0x6Fu8, 0x36u8, 0x34u8) {
+				match ParseMp4Stco(data, payloadStart, boxEnd, true, limits, var curTrack) {
+					.Ok(_) => {}
+					.Err(e) => return .Err(e)
+				}
+			} else if MatchFourCC(data, off + 4, 0x73u8, 0x74u8, 0x73u8, 0x73u8) {
+				match ParseMp4Stss(data, payloadStart, boxEnd, limits, var curTrack) {
+					.Ok(_) => {}
+					.Err(e) => return .Err(e)
+				}
+			}
+		}
+		off = boxEnd
+	}
+	if tracks.Len() == 0 {
+		return .Err(ErrNew(.InvalidFormat, "MP4 contains no tracks"))
+	}
+	.Ok(Mp4ParseResult{ tracks: tracks; packets: packets })
+}

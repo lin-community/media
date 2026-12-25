@@ -1,0 +1,387 @@
+//! Core value types, limits, tracks, packets, and video frame containers for `media`.
+
+import image
+
+/// Supported media container formats.
+pub enum MediaContainerFormat {
+	Mp4
+	WebM
+	Flv
+	MpegTs
+	Gif
+	Apng
+}
+
+/// Supported pixel formats for raw video frames and color conversions.
+pub enum PixelFormat {
+	Rgba8888
+	Yuv420p
+	Nv12
+}
+
+/// Pre-allocation resource limits enforced on untrusted container inputs and pixel operations.
+pub struct MediaLimits {
+	pub maxInputBytes: I64 = 268435456
+	pub maxTracks: I64 = 32
+	pub maxPackets: I64 = 500000
+	pub maxPacketBytes: I64 = 33554432
+	pub maxBoxDepth: I64 = 16
+	pub maxFrameWidth: I64 = 8192
+	pub maxFrameHeight: I64 = 8192
+	pub maxFramePixels: I64 = 33554432
+	pub maxAnimFrames: I64 = 10000
+	pub maxMetadataBytes: I64 = 4194304
+}
+
+def MediaLimits {
+	/// Returns default safe limits (`256 MiB` input, `32` tracks, `500k` packets, `8192x8192` / `32 MP`).
+	pub fun Default() -> MediaLimits {
+		MediaLimits{}
+	}
+
+	/// Validates that all configured limit values are strictly positive (depth/tracks/frames >= 1).
+	pub fun Validate(self) -> Unit ! MediaError {
+		if self.maxInputBytes <= 0 {
+			return .Err(ErrNew(.InvalidArgument, "maxInputBytes must be positive"))
+		}
+		if self.maxTracks <= 0 {
+			return .Err(ErrNew(.InvalidArgument, "maxTracks must be positive"))
+		}
+		if self.maxPackets <= 0 {
+			return .Err(ErrNew(.InvalidArgument, "maxPackets must be positive"))
+		}
+		if self.maxPacketBytes <= 0 {
+			return .Err(ErrNew(.InvalidArgument, "maxPacketBytes must be positive"))
+		}
+		if self.maxBoxDepth <= 0 {
+			return .Err(ErrNew(.InvalidArgument, "maxBoxDepth must be positive"))
+		}
+		if self.maxFrameWidth <= 0 || self.maxFrameHeight <= 0 || self.maxFramePixels <= 0 {
+			return .Err(ErrNew(.InvalidArgument, "frame limits must be positive"))
+		}
+		if self.maxAnimFrames <= 0 {
+			return .Err(ErrNew(.InvalidArgument, "maxAnimFrames must be positive"))
+		}
+		if self.maxMetadataBytes <= 0 {
+			return .Err(ErrNew(.InvalidArgument, "maxMetadataBytes must be positive"))
+		}
+		.Ok(.())
+	}
+}
+
+/// Kind of elementary stream inside a container.
+pub enum MediaTrackKind {
+	Video
+	Audio
+	Subtitle
+	Data
+}
+
+/// Metadata descriptor for one track in a container.
+pub struct MediaTrack {
+	pub id: I32
+	pub kind: MediaTrackKind
+	pub codecTag: String
+	pub timebaseNum: I64 = 1
+	pub timebaseDen: I64 = 1000
+	pub width: I64 = 0
+	pub height: I64 = 0
+	pub sampleRate: I64 = 0
+	pub channels: I64 = 0
+	pub durationTicks: I64 = 0
+	pub extraData: List[U8] = []
+}
+
+/// One demuxed or muxed elementary stream packet.
+pub struct MediaPacket {
+	pub trackId: I32
+	pub pts: I64
+	pub dts: I64
+	pub duration: I64 = 0
+	pub keyframe: Bool = false
+	pub data: List[U8]
+}
+
+/// Raw pixel frame in `RGBA8888`, `YUV420p`, or `NV12` format.
+pub struct VideoFrame {
+	pub width: I64
+	pub height: I64
+	pub format: PixelFormat
+	pub data: List[U8]
+	pub strideY: I64
+	pub strideU: I64 = 0
+	pub strideV: I64 = 0
+	pub pts: I64 = 0
+}
+
+fun CheckedMulPos(a: I64, b: I64) -> ?I64 {
+	if a <= 0 || b <= 0 {
+		return .None
+	}
+	if a > 9223372036854775807 / b {
+		return .None
+	}
+	.Some(a * b)
+}
+
+fun AllocZeroBytes(n: I64) -> List[U8] {
+	let out: List[U8] = List[U8].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push(0u8)
+		i += 1
+	}
+	out
+}
+
+fun ValidateFrameDims(width: I64, height: I64, limits: MediaLimits, requireEven: Bool) -> I64 ! MediaError {
+	if width <= 0 || height <= 0 {
+		return .Err(ErrNew(.InvalidArgument, "frame dimensions must be positive"))
+	}
+	if width > limits.maxFrameWidth || height > limits.maxFrameHeight {
+		return .Err(ErrNew(.LimitExceeded, "frame dimensions exceed maxFrameWidth/maxFrameHeight"))
+	}
+	if requireEven && ((width & 1) != 0 || (height & 1) != 0) {
+		return .Err(ErrNew(.InvalidArgument, "YUV420p/NV12 dimensions must be even"))
+	}
+	match CheckedMulPos(width, height) {
+		.None => return .Err(ErrNew(.LimitExceeded, "frame pixel count overflows I64"))
+		.Some(pixels) => {
+			if pixels > limits.maxFramePixels {
+				return .Err(ErrNew(.LimitExceeded, "frame pixel count exceeds maxFramePixels"))
+			}
+			.Ok(pixels)
+		}
+	}
+}
+
+def VideoFrame {
+	/// Allocates a compact zero-initialized `RGBA8888` frame within `limits`.
+	pub fun NewRgba(width: I64, height: I64, limits: MediaLimits) -> VideoFrame ! MediaError {
+		let pixels = match ValidateFrameDims(width, height, limits, false) {
+			.Ok(p) => p
+			.Err(e) => return .Err(e)
+		}
+		let stride = width * 4
+		let total = match CheckedMulPos(pixels, 4) {
+			.Some(t) => t
+			.None => return .Err(ErrNew(.LimitExceeded, "RGBA byte count overflows I64"))
+		}
+		.Ok(VideoFrame{
+			width: width
+			height: height
+			format: .Rgba8888
+			data: AllocZeroBytes(total)
+			strideY: stride
+			strideU: 0
+			strideV: 0
+			pts: 0
+		})
+	}
+
+	/// Allocates a compact zero-initialized `YUV420p` frame (even dimensions) within `limits`.
+	pub fun NewYuv420p(width: I64, height: I64, limits: MediaLimits) -> VideoFrame ! MediaError {
+		let pixels = match ValidateFrameDims(width, height, limits, true) {
+			.Ok(p) => p
+			.Err(e) => return .Err(e)
+		}
+		let halfW = width / 2
+		let halfH = height / 2
+		let uvBytes = halfW * halfH
+		if uvBytes > (9223372036854775807 - pixels) / 2 {
+			return .Err(ErrNew(.LimitExceeded, "YUV420p byte count overflows I64"))
+		}
+		let total = pixels + uvBytes * 2
+		.Ok(VideoFrame{
+			width: width
+			height: height
+			format: .Yuv420p
+			data: AllocZeroBytes(total)
+			strideY: width
+			strideU: halfW
+			strideV: halfW
+			pts: 0
+		})
+	}
+
+	/// Allocates a compact zero-initialized `NV12` frame (even dimensions) within `limits`.
+	pub fun NewNv12(width: I64, height: I64, limits: MediaLimits) -> VideoFrame ! MediaError {
+		let pixels = match ValidateFrameDims(width, height, limits, true) {
+			.Ok(p) => p
+			.Err(e) => return .Err(e)
+		}
+		let halfH = height / 2
+		let uvBytes = width * halfH
+		if uvBytes > 9223372036854775807 - pixels {
+			return .Err(ErrNew(.LimitExceeded, "NV12 byte count overflows I64"))
+		}
+		let total = pixels + uvBytes
+		.Ok(VideoFrame{
+			width: width
+			height: height
+			format: .Nv12
+			data: AllocZeroBytes(total)
+			strideY: width
+			strideU: width
+			strideV: 0
+			pts: 0
+		})
+	}
+
+	/// Validates frame dimensions, strides, and backing buffer length against `limits`.
+	pub fun Validate(self, limits: MediaLimits) -> Unit ! MediaError {
+		match self.format {
+			.Rgba8888 => {
+				match ValidateFrameDims(self.width, self.height, limits, false) {
+					.Ok(_) => {}
+					.Err(e) => return .Err(e)
+				}
+				let rowBytes = self.width * 4
+				if self.strideY < rowBytes {
+					return .Err(ErrNew(.InvalidArgument, "RGBA strideY smaller than width * 4"))
+				}
+				let minLen = match CheckedMulPos(self.strideY, self.height - 1) {
+					.Some(off) => {
+						if rowBytes > 9223372036854775807 - off {
+							return .Err(ErrNew(.LimitExceeded, "RGBA buffer size overflows I64"))
+						}
+						off + rowBytes
+					}
+					.None => {
+						if self.height == 1 {
+							rowBytes
+						} else {
+							return .Err(ErrNew(.LimitExceeded, "RGBA stride * height overflows I64"))
+						}
+					}
+				}
+				if self.data.Len() < minLen {
+					return .Err(ErrNew(.InvalidArgument, "RGBA frame buffer too short"))
+				}
+			}
+			.Yuv420p => {
+				match ValidateFrameDims(self.width, self.height, limits, true) {
+					.Ok(_) => {}
+					.Err(e) => return .Err(e)
+				}
+				let halfW = self.width / 2
+				let halfH = self.height / 2
+				if self.strideY < self.width || self.strideU < halfW || self.strideV < halfW {
+					return .Err(ErrNew(.InvalidArgument, "YUV420p plane stride too small"))
+				}
+				let ySize = self.strideY * self.height
+				let uSize = self.strideU * halfH
+				let vSize = self.strideV * halfH
+				if ySize > 9223372036854775807 - uSize || ySize + uSize > 9223372036854775807 - vSize {
+					return .Err(ErrNew(.LimitExceeded, "YUV420p buffer size overflows I64"))
+				}
+				if self.data.Len() < ySize + uSize + vSize {
+					return .Err(ErrNew(.InvalidArgument, "YUV420p frame buffer too short"))
+				}
+			}
+			.Nv12 => {
+				match ValidateFrameDims(self.width, self.height, limits, true) {
+					.Ok(_) => {}
+					.Err(e) => return .Err(e)
+				}
+				let halfH = self.height / 2
+				if self.strideY < self.width || self.strideU < self.width {
+					return .Err(ErrNew(.InvalidArgument, "NV12 plane stride too small"))
+				}
+				let ySize = self.strideY * self.height
+				let uvSize = self.strideU * halfH
+				if ySize > 9223372036854775807 - uvSize {
+					return .Err(ErrNew(.LimitExceeded, "NV12 buffer size overflows I64"))
+				}
+				if self.data.Len() < ySize + uvSize {
+					return .Err(ErrNew(.InvalidArgument, "NV12 frame buffer too short"))
+				}
+			}
+		}
+		.Ok(.())
+	}
+
+	/// Converts this frame to a compact `image.Image` (RGBA8888).
+	pub fun ToImage(self) -> image.Image ! MediaError {
+		let limits = MediaLimits.Default()
+		match self.Validate(limits) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(e)
+		}
+		let dstRow = self.width * 4
+		let total = self.width * self.height * 4
+		var rgba = AllocZeroBytes(total)
+		match self.format {
+			.Rgba8888 => {
+				var y: I64 = 0
+				for y < self.height {
+					let srcOff = y * self.strideY
+					let dstOff = y * dstRow
+					var x: I64 = 0
+					for x < dstRow {
+						rgba[dstOff + x] = self.data[srcOff + x]
+						x += 1
+					}
+					y += 1
+				}
+			}
+			.Yuv420p => {
+				let halfH = self.height / 2
+				let ySize = self.strideY * self.height
+				let uSize = self.strideU * halfH
+				let vSize = self.strideV * halfH
+				let ySlice = self.data[0..ySize]
+				let uSlice = self.data[ySize..ySize + uSize]
+				let vSlice = self.data[ySize + uSize..ySize + uSize + vSize]
+				match Yuv420pToRgbaInto(
+					ySlice,
+					uSlice,
+					vSlice,
+					self.width,
+					self.height,
+					self.strideY,
+					self.strideU,
+					self.strideV,
+					var rgba,
+					dstRow
+				) {
+					.Ok(_) => {}
+					.Err(e) => return .Err(e)
+				}
+			}
+			.Nv12 => {
+				let halfH = self.height / 2
+				let ySize = self.strideY * self.height
+				let uvSize = self.strideU * halfH
+				let ySlice = self.data[0..ySize]
+				let uvSlice = self.data[ySize..ySize + uvSize]
+				match Nv12ToRgbaInto(ySlice, uvSlice, self.width, self.height, self.strideY, self.strideU, var rgba, dstRow) {
+					.Ok(_) => {}
+					.Err(e) => return .Err(e)
+				}
+			}
+		}
+		match image.Image.FromPixels(self.width, self.height, rgba) {
+			.Ok(img) => .Ok(img)
+			.Err(msg) => .Err(ErrNew(.CodecBridgeError, msg))
+		}
+	}
+}
+
+fun CloneBytes(s: Slice[U8]) -> List[U8] {
+	let n = s.Len()
+	let out: List[U8] = List[U8].WithCapacity(n)
+	if n > 0 {
+		out.AppendSlice(s)
+	}
+	out
+}
+
+fun CloneList(src: List[U8]) -> List[U8] {
+	let n = src.Len()
+	let out: List[U8] = List[U8].WithCapacity(n)
+	if n > 0 {
+		out.AppendSlice(src.AsSlice())
+	}
+	out
+}

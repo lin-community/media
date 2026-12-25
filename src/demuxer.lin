@@ -1,0 +1,195 @@
+//! Unified Sans-IO `Demuxer` facade across MP4, WebM, FLV, MPEG-TS, GIF, and APNG.
+
+/// Container demuxer holding parsed track metadata and a cursor over demuxed packets.
+pub struct Demuxer {
+	format: MediaContainerFormat
+	tracks: List[MediaTrack]
+	mp4Data: Slice[U8]
+	mp4Refs: List[Mp4PacketRef]
+	packets: List[MediaPacket]
+	useMp4Refs: Bool
+	cursor: I64
+	limits: MediaLimits
+}
+
+def Demuxer {
+	/// Opens a container buffer using `MediaLimits.Default()`.
+	pub fun Open(data: Slice[U8]) -> Demuxer ! MediaError {
+		Demuxer.OpenWithLimits(data, MediaLimits.Default())
+	}
+
+	/// Opens a container buffer enforcing caller-supplied resource `limits`.
+	pub fun OpenWithLimits(data: Slice[U8], limits: MediaLimits) -> Demuxer ! MediaError {
+		match limits.Validate() {
+			.Ok(_) => {}
+			.Err(e) => return .Err(e)
+		}
+		if data.Len() > limits.maxInputBytes {
+			return .Err(ErrNew(.LimitExceeded, "input size exceeds maxInputBytes"))
+		}
+		let fmt = match DetectContainerFormat(data) {
+			.Some(f) => f
+			.None => return .Err(ErrNew(.InvalidFormat, "unrecognized media container format"))
+		}
+		match fmt {
+			.Mp4 => {
+				let res = match ParseMp4(data, limits) {
+					.Ok(v) => v
+					.Err(e) => return .Err(e)
+				}
+				.Ok(Demuxer{
+					format: .Mp4
+					tracks: res.tracks
+					mp4Data: data
+					mp4Refs: res.packets
+					packets: []
+					useMp4Refs: true
+					cursor: 0
+					limits: limits
+				})
+			}
+			.WebM => {
+				let res = match ParseWebm(data, limits) {
+					.Ok(v) => v
+					.Err(e) => return .Err(e)
+				}
+				.Ok(Demuxer{
+					format: .WebM
+					tracks: res.tracks
+					mp4Data: data[0..0]
+					mp4Refs: []
+					packets: res.packets
+					useMp4Refs: false
+					cursor: 0
+					limits: limits
+				})
+			}
+			.Flv => {
+				let res = match ParseFlv(data, limits) {
+					.Ok(v) => v
+					.Err(e) => return .Err(e)
+				}
+				.Ok(Demuxer{
+					format: .Flv
+					tracks: res.tracks
+					mp4Data: data[0..0]
+					mp4Refs: []
+					packets: res.packets
+					useMp4Refs: false
+					cursor: 0
+					limits: limits
+				})
+			}
+			.MpegTs => {
+				let res = match ParseMpegTs(data, limits) {
+					.Ok(v) => v
+					.Err(e) => return .Err(e)
+				}
+				.Ok(Demuxer{
+					format: .MpegTs
+					tracks: res.tracks
+					mp4Data: data[0..0]
+					mp4Refs: []
+					packets: res.packets
+					useMp4Refs: false
+					cursor: 0
+					limits: limits
+				})
+			}
+			.Gif => {
+				let res = match ParseGif(data, limits) {
+					.Ok(v) => v
+					.Err(e) => return .Err(e)
+				}
+				.Ok(Demuxer{
+					format: .Gif
+					tracks: res.tracks
+					mp4Data: data[0..0]
+					mp4Refs: []
+					packets: res.packets
+					useMp4Refs: false
+					cursor: 0
+					limits: limits
+				})
+			}
+			.Apng => {
+				let res = match ParseApng(data, limits) {
+					.Ok(v) => v
+					.Err(e) => return .Err(e)
+				}
+				.Ok(Demuxer{
+					format: .Apng
+					tracks: res.tracks
+					mp4Data: data[0..0]
+					mp4Refs: []
+					packets: res.packets
+					useMp4Refs: false
+					cursor: 0
+					limits: limits
+				})
+			}
+		}
+	}
+
+	/// Returns the detected container format.
+	pub fun Format(self) -> MediaContainerFormat {
+		self.format
+	}
+
+	/// Returns the list of elementary tracks discovered in the container.
+	pub fun Tracks(self) -> List[MediaTrack] {
+		let out: List[MediaTrack] = List[MediaTrack].WithCapacity(self.tracks.Len())
+		var i: I64 = 0
+		for i < self.tracks.Len() {
+			out.Push(self.tracks[i])
+			i += 1
+		}
+		out
+	}
+
+	/// Returns the total number of packets available.
+	pub fun PacketCount(self) -> I64 {
+		if self.useMp4Refs {
+			self.mp4Refs.Len()
+		} else {
+			self.packets.Len()
+		}
+	}
+
+	/// Returns the next packet in stream order, or `.None` at end-of-stream.
+	pub fun NextPacket(var self) -> ?MediaPacket ! MediaError {
+		if self.useMp4Refs {
+			if self.cursor >= self.mp4Refs.Len() {
+				return .Ok(.None)
+			}
+			let r = self.mp4Refs[self.cursor]
+			self.cursor += 1
+			if r.dataOff < 0 || r.dataLen < 0 || r.dataLen > self.mp4Data.Len() - r.dataOff {
+				return .Err(ErrAt(.Truncated, "MP4 packet payload out of bounds", r.dataOff))
+			}
+			if r.dataLen > self.limits.maxPacketBytes {
+				return .Err(ErrAt(.LimitExceeded, "MP4 packet payload exceeds maxPacketBytes", r.dataOff))
+			}
+			.Ok(.Some(MediaPacket{
+				trackId: r.trackId
+				pts: r.pts
+				dts: r.dts
+				duration: r.duration
+				keyframe: r.keyframe
+				data: CloneBytes(self.mp4Data[r.dataOff..r.dataOff + r.dataLen])
+			}))
+		} else {
+			if self.cursor >= self.packets.Len() {
+				return .Ok(.None)
+			}
+			let pkt = self.packets[self.cursor]
+			self.cursor += 1
+			.Ok(.Some(pkt))
+		}
+	}
+
+	/// Rewinds the packet cursor back to the beginning.
+	pub fun Reset(var self) {
+		self.cursor = 0
+	}
+}

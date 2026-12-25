@@ -1,0 +1,335 @@
+//! Sequential ISOBMFF / MP4 muxer (`ftyp`, `mdat`, `moov`, `mvhd`, `trak`, `stbl`, `co64`).
+
+fun BeginMp4Box(var out: List[U8], tag: String) -> I64 {
+	let pos = out.Len()
+	PushU32BE(var out, 0)
+	PushFourCC(var out, tag)
+	pos
+}
+
+fun EndMp4Box(var out: List[U8], pos: I64) {
+	PutU32BE(var out, pos, out.Len() - pos)
+}
+
+fun MuxMp4(tracks: List[MediaTrack], packets: List[MediaPacket], limits: MediaLimits) -> List[U8] ! MediaError {
+	if tracks.Len() == 0 {
+		return .Err(ErrNew(.InvalidArgument, "MP4 mux requires at least one track"))
+	}
+	var estSize: I64 = 256
+	var i: I64 = 0
+	for i < packets.Len() {
+		estSize += packets[i].data.Len() + 32
+		i += 1
+	}
+	if estSize > limits.maxInputBytes {
+		return .Err(ErrNew(.LimitExceeded, "MP4 output exceeds maxInputBytes"))
+	}
+	var out: List[U8] = List[U8].WithCapacity(estSize)
+
+	// ftyp box.
+	let ftyp = BeginMp4Box(var out, "ftyp")
+	PushFourCC(var out, "isom")
+	PushU32BE(var out, 512)
+	PushFourCC(var out, "isom")
+	PushFourCC(var out, "iso2")
+	PushFourCC(var out, "mp41")
+	EndMp4Box(var out, ftyp)
+
+	// mdat box: record exact byte offsets per packet.
+	let mdat = BeginMp4Box(var out, "mdat")
+	let pktOffsets: List[I64] = List[I64].WithCapacity(packets.Len())
+	i = 0
+	for i < packets.Len() {
+		pktOffsets.Push(out.Len())
+		out.AppendSlice(packets[i].data.AsSlice())
+		i += 1
+	}
+	EndMp4Box(var out, mdat)
+
+	// moov box.
+	let moov = BeginMp4Box(var out, "moov")
+	let mvhd = BeginMp4Box(var out, "mvhd")
+	PushU32BE(var out, 0) // version + flags
+	PushU32BE(var out, 0) // creation_time
+	PushU32BE(var out, 0) // modification_time
+	PushU32BE(var out, 1000) // timescale
+	var maxDur: I64 = 0
+	i = 0
+	for i < tracks.Len() {
+		if tracks[i].durationTicks > maxDur {
+			maxDur = tracks[i].durationTicks
+		}
+		i += 1
+	}
+	PushU32BE(var out, maxDur)
+	PushU32BE(var out, 0x00010000) // rate 1.0
+	PushU16BE(var out, 0x0100) // volume 1.0
+	var z: I64 = 0
+	for z < 10 {
+		out.Push(0u8)
+		z += 1
+	}
+	// Identity matrix (3x3 fixed).
+	PushU32BE(var out, 0x00010000)
+	PushU32BE(var out, 0)
+	PushU32BE(var out, 0)
+	PushU32BE(var out, 0)
+	PushU32BE(var out, 0x00010000)
+	PushU32BE(var out, 0)
+	PushU32BE(var out, 0)
+	PushU32BE(var out, 0)
+	PushU32BE(var out, 0x40000000)
+	z = 0
+	for z < 24 {
+		out.Push(0u8)
+		z += 1
+	}
+	PushU32BE(var out, tracks.Len() + 1) // next_track_ID
+	EndMp4Box(var out, mvhd)
+
+	var tIdx: I64 = 0
+	for tIdx < tracks.Len() {
+		let tr = tracks[tIdx]
+		let sampleIdx: List[I64] = []
+		var totalDur: I64 = 0
+		var pIdx: I64 = 0
+		for pIdx < packets.Len() {
+			if packets[pIdx].trackId == tr.id {
+				sampleIdx.Push(pIdx)
+				totalDur += packets[pIdx].duration
+			}
+			pIdx += 1
+		}
+		if totalDur == 0 {
+			totalDur = tr.durationTicks
+		}
+		let timescale = if tr.timebaseDen > 0 {
+			tr.timebaseDen
+		} else {
+			1000
+		}
+
+		let trak = BeginMp4Box(var out, "trak")
+		let tkhd = BeginMp4Box(var out, "tkhd")
+		PushU32BE(var out, 3) // v0, enabled+in_movie
+		PushU32BE(var out, 0)
+		PushU32BE(var out, 0)
+		PushU32BE(var out, tr.id as I64)
+		PushU32BE(var out, 0)
+		PushU32BE(var out, totalDur)
+		PushU32BE(var out, 0)
+		PushU32BE(var out, 0)
+		PushU16BE(var out, 0)
+		PushU16BE(var out, 0)
+		PushU16BE(var out, match tr.kind {
+			.Audio => 0x0100
+			_ => 0
+		})
+		PushU16BE(var out, 0)
+		PushU32BE(var out, 0x00010000)
+		PushU32BE(var out, 0)
+		PushU32BE(var out, 0)
+		PushU32BE(var out, 0)
+		PushU32BE(var out, 0x00010000)
+		PushU32BE(var out, 0)
+		PushU32BE(var out, 0)
+		PushU32BE(var out, 0)
+		PushU32BE(var out, 0x40000000)
+		PushU32BE(var out, tr.width << 16)
+		PushU32BE(var out, tr.height << 16)
+		EndMp4Box(var out, tkhd)
+
+		let mdia = BeginMp4Box(var out, "mdia")
+		let mdhd = BeginMp4Box(var out, "mdhd")
+		PushU32BE(var out, 0)
+		PushU32BE(var out, 0)
+		PushU32BE(var out, 0)
+		PushU32BE(var out, timescale)
+		PushU32BE(var out, totalDur)
+		PushU16BE(var out, 0x55C4)
+		PushU16BE(var out, 0)
+		EndMp4Box(var out, mdhd)
+
+		let hdlr = BeginMp4Box(var out, "hdlr")
+		PushU32BE(var out, 0)
+		PushU32BE(var out, 0)
+		let hTag = match tr.kind {
+			.Video => "vide"
+			.Audio => "soun"
+			.Subtitle => "subt"
+			.Data => "meta"
+		}
+		PushFourCC(var out, hTag)
+		PushU32BE(var out, 0)
+		PushU32BE(var out, 0)
+		PushU32BE(var out, 0)
+		out.Push(0u8)
+		EndMp4Box(var out, hdlr)
+
+		let minf = BeginMp4Box(var out, "minf")
+		let stbl = BeginMp4Box(var out, "stbl")
+
+		let stsd = BeginMp4Box(var out, "stsd")
+		PushU32BE(var out, 0)
+		PushU32BE(var out, 1)
+		let tag = if tr.codecTag.Len() > 0 {
+			tr.codecTag
+		} else {
+			match tr.kind {
+				.Video => "avc1"
+				.Audio => "mp4a"
+				_ => "data"
+			}
+		}
+		let entry = BeginMp4Box(var out, tag)
+		z = 0
+		for z < 6 {
+			out.Push(0u8)
+			z += 1
+		}
+		PushU16BE(var out, 1) // data_reference_index
+		match tr.kind {
+			.Video => {
+				PushU16BE(var out, 0)
+				PushU16BE(var out, 0)
+				PushU32BE(var out, 0)
+				PushU32BE(var out, 0)
+				PushU32BE(var out, 0)
+				PushU16BE(var out, tr.width)
+				PushU16BE(var out, tr.height)
+				PushU32BE(var out, 0x00480000)
+				PushU32BE(var out, 0x00480000)
+				PushU32BE(var out, 0)
+				PushU16BE(var out, 1)
+				z = 0
+				for z < 32 {
+					out.Push(0u8)
+					z += 1
+				}
+				PushU16BE(var out, 0x0018)
+				PushU16BE(var out, 0xFFFF)
+				if tr.extraData.Len() > 0 {
+					out.AppendSlice(tr.extraData.AsSlice())
+				}
+			}
+			.Audio => {
+				PushU32BE(var out, 0)
+				PushU32BE(var out, 0)
+				PushU16BE(var out, if tr.channels > 0 { tr.channels } else { 2 })
+				PushU16BE(var out, 16)
+				PushU16BE(var out, 0)
+				PushU16BE(var out, 0)
+				PushU32BE(var out, (if tr.sampleRate > 0 {
+					tr.sampleRate
+				} else {
+					48000
+				}) << 16)
+			}
+			_ => {}
+		}
+		EndMp4Box(var out, entry)
+		EndMp4Box(var out, stsd)
+
+		// stts: one entry per sample (exact duration round-trip).
+		let stts = BeginMp4Box(var out, "stts")
+		PushU32BE(var out, 0)
+		PushU32BE(var out, sampleIdx.Len())
+		var k: I64 = 0
+		for k < sampleIdx.Len() {
+			PushU32BE(var out, 1)
+			PushU32BE(var out, packets[sampleIdx[k]].duration)
+			k += 1
+		}
+		EndMp4Box(var out, stts)
+
+		// ctts: v1 signed offsets if any packet has pts != dts.
+		var needCtts = false
+		k = 0
+		for k < sampleIdx.Len() {
+			let pkt = packets[sampleIdx[k]]
+			if pkt.pts != pkt.dts {
+				needCtts = true
+				break
+			}
+			k += 1
+		}
+		if needCtts {
+			let ctts = BeginMp4Box(var out, "ctts")
+			PushU32BE(var out, 0x01000000) // version 1
+			PushU32BE(var out, sampleIdx.Len())
+			k = 0
+			for k < sampleIdx.Len() {
+				let pkt = packets[sampleIdx[k]]
+				PushU32BE(var out, 1)
+				PushU32BE(var out, pkt.pts - pkt.dts & 0xFFFFFFFF)
+				k += 1
+			}
+			EndMp4Box(var out, ctts)
+		}
+
+		// stsc: 1 sample per chunk.
+		let stsc = BeginMp4Box(var out, "stsc")
+		PushU32BE(var out, 0)
+		PushU32BE(var out, 1)
+		PushU32BE(var out, 1)
+		PushU32BE(var out, 1)
+		PushU32BE(var out, 1)
+		EndMp4Box(var out, stsc)
+
+		// stsz.
+		let stsz = BeginMp4Box(var out, "stsz")
+		PushU32BE(var out, 0)
+		PushU32BE(var out, 0)
+		PushU32BE(var out, sampleIdx.Len())
+		k = 0
+		for k < sampleIdx.Len() {
+			PushU32BE(var out, packets[sampleIdx[k]].data.Len())
+			k += 1
+		}
+		EndMp4Box(var out, stsz)
+
+		// co64.
+		let co64 = BeginMp4Box(var out, "co64")
+		PushU32BE(var out, 0)
+		PushU32BE(var out, sampleIdx.Len())
+		k = 0
+		for k < sampleIdx.Len() {
+			PushU64BE(var out, pktOffsets[sampleIdx[k]])
+			k += 1
+		}
+		EndMp4Box(var out, co64)
+
+		// stss (if not all keyframes).
+		var allKey = true
+		let syncNos: List[I64] = []
+		k = 0
+		for k < sampleIdx.Len() {
+			if packets[sampleIdx[k]].keyframe {
+				syncNos.Push(k + 1)
+			} else {
+				allKey = false
+			}
+			k += 1
+		}
+		if !allKey {
+			let stss = BeginMp4Box(var out, "stss")
+			PushU32BE(var out, 0)
+			PushU32BE(var out, syncNos.Len())
+			k = 0
+			for k < syncNos.Len() {
+				PushU32BE(var out, syncNos[k])
+				k += 1
+			}
+			EndMp4Box(var out, stss)
+		}
+
+		EndMp4Box(var out, stbl)
+		EndMp4Box(var out, minf)
+		EndMp4Box(var out, mdia)
+		EndMp4Box(var out, trak)
+		tIdx += 1
+	}
+
+	EndMp4Box(var out, moov)
+	.Ok(out)
+}

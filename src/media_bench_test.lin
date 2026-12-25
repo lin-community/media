@@ -1,0 +1,158 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+struct MediaBenchBufs {
+	dst: List[U8]
+	dstY: List[U8]
+	dstU: List[U8]
+	dstV: List[U8]
+}
+
+@Bench
+fun BenchYuv420pToRgba1080p(b: ^testing.Bench) {
+	let w: I64 = 1920
+	let h: I64 = 1080
+	let yPlane = AllocZeroBytes(w * h)
+	let uPlane = AllocZeroBytes(w / 2 * (h / 2))
+	let vPlane = AllocZeroBytes(w / 2 * (h / 2))
+	var i: I64 = 0
+	for i < yPlane.Len() {
+		yPlane[i] = (i * 31 + 16 & 0xFF) as U8
+		i += 1
+	}
+	i = 0
+	for i < uPlane.Len() {
+		uPlane[i] = (i * 17 + 64 & 0xFF) as U8
+		vPlane[i] = (i * 23 + 96 & 0xFF) as U8
+		i += 1
+	}
+	let st = box MediaBenchBufs{
+		dst: AllocZeroBytes(w * h * 4)
+		dstY: []
+		dstU: []
+		dstV: []
+	}
+	b.SetBytes(w * h * 4)
+	b.Iter(() => {
+		var dst = st.dst
+		match Yuv420pToRgbaInto(yPlane.AsSlice(), uPlane.AsSlice(), vPlane.AsSlice(), w, h, w, w / 2, w / 2, var dst, w * 4) {
+			.Ok(_) => b.Keep(dst[0])
+			.Err(_) => b.Keep(0u8)
+		}
+	})
+}
+
+@Bench
+fun BenchRgbaToYuv420p1080p(b: ^testing.Bench) {
+	let w: I64 = 1920
+	let h: I64 = 1080
+	let src = AllocZeroBytes(w * h * 4)
+	var i: I64 = 0
+	for i < src.Len() {
+		src[i] = (i * 19 & 0xFF) as U8
+		i += 1
+	}
+	let st = box MediaBenchBufs{
+		dst: []
+		dstY: AllocZeroBytes(w * h)
+		dstU: AllocZeroBytes(w / 2 * (h / 2))
+		dstV: AllocZeroBytes(w / 2 * (h / 2))
+	}
+	b.SetBytes(w * h * 4)
+	b.Iter(() => {
+		var dstY = st.dstY
+		var dstU = st.dstU
+		var dstV = st.dstV
+		match RgbaToYuv420pInto(src.AsSlice(), w, h, w * 4, var dstY, var dstU, var dstV, w, w / 2, w / 2) {
+			.Ok(_) => b.Keep(dstY[0])
+			.Err(_) => b.Keep(0u8)
+		}
+	})
+}
+
+@Bench
+fun BenchResizeRgba1080pTo720p(b: ^testing.Bench) {
+	let sw: I64 = 1920
+	let sh: I64 = 1080
+	let dw: I64 = 1280
+	let dh: I64 = 720
+	let src = AllocZeroBytes(sw * sh * 4)
+	var i: I64 = 0
+	for i < src.Len() {
+		src[i] = (i * 29 & 0xFF) as U8
+		i += 1
+	}
+	let st = box MediaBenchBufs{
+		dst: AllocZeroBytes(dw * dh * 4)
+		dstY: []
+		dstU: []
+		dstV: []
+	}
+	b.SetBytes(dw * dh * 4)
+	b.Iter(() => {
+		var dst = st.dst
+		match ResizeRgbaBilinearInto(src.AsSlice(), sw, sh, sw * 4, var dst, dw, dh, dw * 4) {
+			.Ok(_) => b.Keep(dst[0])
+			.Err(_) => b.Keep(0u8)
+		}
+	})
+}
+
+@Bench
+fun BenchMp4Demux1000Packets(b: ^testing.Bench) {
+	var mux = match Muxer.New(.Mp4) {
+		.Ok(m) => m
+		.Err(_) => return
+	}
+	let vid = match mux.AddTrack(MediaTrack{
+		id: 1
+		kind: .Video
+		codecTag: "avc1"
+		width: 1920
+		height: 1080
+	}) {
+		.Ok(id) => id
+		.Err(_) => return
+	}
+	var i: I64 = 0
+	for i < 1000 {
+		let pay: List[U8] = [i as U8, (i >> 8) as U8, 0x11u8, 0x22u8, 0x33u8, 0x44u8]
+		match mux.WritePacket(MediaPacket{
+			trackId: vid
+			pts: i * 33
+			dts: i * 33
+			duration: 33
+			keyframe: i % 30 == 0
+			data: pay
+		}) {
+			.Ok(_) => {}
+			.Err(_) => return
+		}
+		i += 1
+	}
+	let mp4 = match mux.Finish() {
+		.Ok(buf) => buf
+		.Err(_) => return
+	}
+	b.SetBytes(mp4.Len())
+	b.Iter(() => {
+		match Demuxer.Open(mp4.AsSlice()) {
+			.Ok(dmx) => {
+				var d = dmx
+				var count: I64 = 0
+				for true {
+					match d.NextPacket() {
+						.Ok(opt) => match opt {
+							.Some(pkt) => count += pkt.data.Len()
+							.None => break
+						}
+						.Err(_) => break
+					}
+				}
+				b.Keep(count)
+			}
+			.Err(_) => b.Keep(0)
+		}
+	})
+}

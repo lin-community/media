@@ -1,0 +1,111 @@
+//! Unified Sans-IO `Muxer` facade across MP4, WebM, FLV, MPEG-TS, GIF, and APNG.
+
+/// Container muxer accumulating tracks and packets before serializing in `Finish()`.
+pub struct Muxer {
+	format: MediaContainerFormat
+	tracks: List[MediaTrack]
+	packets: List[MediaPacket]
+	limits: MediaLimits
+	nextTrackId: I32
+	finished: Bool
+}
+
+def Muxer {
+	/// Creates a new muxer for `format` using `MediaLimits.Default()`.
+	pub fun New(format: MediaContainerFormat) -> Muxer ! MediaError {
+		Muxer.NewWithLimits(format, MediaLimits.Default())
+	}
+
+	/// Creates a new muxer enforcing caller-supplied resource `limits`.
+	pub fun NewWithLimits(format: MediaContainerFormat, limits: MediaLimits) -> Muxer ! MediaError {
+		match limits.Validate() {
+			.Ok(_) => {}
+			.Err(e) => return .Err(e)
+		}
+		.Ok(Muxer{
+			format: format
+			tracks: []
+			packets: []
+			limits: limits
+			nextTrackId: 1
+			finished: false
+		})
+	}
+
+	/// Returns the configured container format.
+	pub fun Format(self) -> MediaContainerFormat {
+		self.format
+	}
+
+	/// Registers a track and returns its assigned track ID.
+	pub fun AddTrack(var self, track: MediaTrack) -> I32 ! MediaError {
+		if self.finished {
+			return .Err(ErrNew(.InvalidArgument, "Muxer already finished"))
+		}
+		if self.tracks.Len() >= self.limits.maxTracks {
+			return .Err(ErrNew(.LimitExceeded, "track count exceeds maxTracks"))
+		}
+		var assigned = track.id
+		if assigned <= 0 {
+			assigned = self.nextTrackId
+		}
+		if assigned >= self.nextTrackId {
+			self.nextTrackId = assigned + 1
+		}
+		var copy = track
+		copy.id = assigned
+		copy.extraData = CloneList(track.extraData)
+		self.tracks.Push(copy)
+		.Ok(assigned)
+	}
+
+	/// Appends a packet for an already-registered track.
+	pub fun WritePacket(var self, packet: MediaPacket) -> Unit ! MediaError {
+		if self.finished {
+			return .Err(ErrNew(.InvalidArgument, "Muxer already finished"))
+		}
+		if self.packets.Len() >= self.limits.maxPackets {
+			return .Err(ErrNew(.LimitExceeded, "packet count exceeds maxPackets"))
+		}
+		if packet.data.Len() > self.limits.maxPacketBytes {
+			return .Err(ErrNew(.LimitExceeded, "packet payload exceeds maxPacketBytes"))
+		}
+		var found = false
+		var i: I64 = 0
+		for i < self.tracks.Len() {
+			if self.tracks[i].id == packet.trackId {
+				found = true
+				break
+			}
+			i += 1
+		}
+		if !found {
+			return .Err(ErrNew(.InvalidArgument, "packet references unknown trackId"))
+		}
+		self.packets.Push(MediaPacket{
+			trackId: packet.trackId
+			pts: packet.pts
+			dts: packet.dts
+			duration: packet.duration
+			keyframe: packet.keyframe
+			data: CloneList(packet.data)
+		})
+		.Ok(.())
+	}
+
+	/// Finalizes and returns the complete encoded container byte buffer.
+	pub fun Finish(var self) -> List[U8] ! MediaError {
+		if self.finished {
+			return .Err(ErrNew(.InvalidArgument, "Muxer already finished"))
+		}
+		self.finished = true
+		match self.format {
+			.Mp4 => MuxMp4(self.tracks, self.packets, self.limits)
+			.WebM => MuxWebm(self.tracks, self.packets, self.limits)
+			.Flv => MuxFlv(self.tracks, self.packets, self.limits)
+			.MpegTs => MuxMpegTs(self.tracks, self.packets, self.limits)
+			.Gif => MuxGif(self.tracks, self.packets, self.limits)
+			.Apng => MuxApng(self.tracks, self.packets, self.limits)
+		}
+	}
+}

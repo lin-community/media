@@ -1,0 +1,552 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun LcgNext(var state: U64) -> U64 {
+	state = state * 6364136223846793005u64 + 1442695040888963407u64
+	state
+}
+
+fun ScalarYuv420pToRgbaRef(
+	yPlane: Slice[U8],
+	uPlane: Slice[U8],
+	vPlane: Slice[U8],
+	width: I64,
+	height: I64,
+	strideY: I64,
+	strideU: I64,
+	strideV: I64,
+	var dst: List[U8],
+	dstStride: I64
+) {
+	var y: I64 = 0
+	for y < height {
+		let yRow = y * strideY
+		let uvRow = y >> 1
+		let uRow = uvRow * strideU
+		let vRow = uvRow * strideV
+		let dRow = y * dstStride
+		var x: I64 = 0
+		for x < width {
+			let c = (yPlane[yRow + x] as F32 - 16.0 as F32) * 1.164 as F32 + 0.5 as F32
+			let d = uPlane[uRow + (x >> 1)] as F32 - 128.0 as F32
+			let e = vPlane[vRow + (x >> 1)] as F32 - 128.0 as F32
+			let o = dRow + x * 4
+			dst[o] = ClampU8F32(c + 1.596 as F32 * e)
+			dst[o + 1] = ClampU8F32(c - 0.392 as F32 * d - 0.813 as F32 * e)
+			dst[o + 2] = ClampU8F32(c + 2.017 as F32 * d)
+			dst[o + 3] = 255u8
+			x += 1
+		}
+		y += 1
+	}
+}
+
+fun ScalarRgbaToYuv420pRef(
+	srcRgba: Slice[U8],
+	width: I64,
+	height: I64,
+	srcStride: I64,
+	var dstY: List[U8],
+	var dstU: List[U8],
+	var dstV: List[U8],
+	strideY: I64,
+	strideU: I64,
+	strideV: I64
+) {
+	var y: I64 = 0
+	for y < height {
+		let sRow = y * srcStride
+		let yRow = y * strideY
+		var x: I64 = 0
+		for x < width {
+			let o = sRow + x * 4
+			let r = srcRgba[o] as F32
+			let g = srcRgba[o + 1] as F32
+			let b = srcRgba[o + 2] as F32
+			dstY[yRow + x] = ClampU8F32(0.256788 as F32 * r + 0.504129 as F32 * g + 0.097906 as F32 * b + 16.5 as F32)
+			x += 1
+		}
+		y += 1
+	}
+	let halfH = height >> 1
+	let halfW = width >> 1
+	var cy: I64 = 0
+	for cy < halfH {
+		let r0 = (cy << 1) * srcStride
+		let r1 = r0 + srcStride
+		let uRow = cy * strideU
+		let vRow = cy * strideV
+		var cx: I64 = 0
+		for cx < halfW {
+			let p = cx << 3
+			let avgR = (srcRgba[r0 + p] as I64 + srcRgba[r0 + p + 4] as I64 + srcRgba[r1 + p] as I64 +
+				srcRgba[r1 + p + 4] as I64) as F32 * 0.25 as F32
+			let avgG = (srcRgba[r0 + p + 1] as I64 + srcRgba[r0 + p + 5] as I64 +
+				srcRgba[r1 + p + 1] as I64 + srcRgba[r1 + p + 5] as I64) as F32 * 0.25 as F32
+			let avgB = (srcRgba[r0 + p + 2] as I64 + srcRgba[r0 + p + 6] as I64 +
+				srcRgba[r1 + p + 2] as I64 + srcRgba[r1 + p + 6] as I64) as F32 * 0.25 as F32
+			dstU[uRow + cx] = ClampU8F32(-(0.148223 as F32) * avgR - 0.290993 as F32 * avgG + 0.439216 as F32 * avgB + 128.5 as F32)
+			dstV[vRow + cx] = ClampU8F32(0.439216 as F32 * avgR - 0.367788 as F32 * avgG - 0.071427 as F32 * avgB + 128.5 as F32)
+			cx += 1
+		}
+		cy += 1
+	}
+}
+
+fun ScalarNv12ToRgbaRef(
+	yPlane: Slice[U8],
+	uvPlane: Slice[U8],
+	width: I64,
+	height: I64,
+	strideY: I64,
+	strideUv: I64,
+	var dst: List[U8],
+	dstStride: I64
+) {
+	var y: I64 = 0
+	for y < height {
+		let yRow = y * strideY
+		let uvRow = (y >> 1) * strideUv
+		let dRow = y * dstStride
+		var x: I64 = 0
+		for x < width {
+			let uvOff = uvRow + (x & -2)
+			let c = (yPlane[yRow + x] as F32 - 16.0 as F32) * 1.164 as F32 + 0.5 as F32
+			let d = uvPlane[uvOff] as F32 - 128.0 as F32
+			let e = uvPlane[uvOff + 1] as F32 - 128.0 as F32
+			let o = dRow + x * 4
+			dst[o] = ClampU8F32(c + 1.596 as F32 * e)
+			dst[o + 1] = ClampU8F32(c - 0.392 as F32 * d - 0.813 as F32 * e)
+			dst[o + 2] = ClampU8F32(c + 2.017 as F32 * d)
+			dst[o + 3] = 255u8
+			x += 1
+		}
+		y += 1
+	}
+}
+
+fun ScalarResizeBilinearRef(
+	src: Slice[U8],
+	srcW: I64,
+	srcH: I64,
+	srcStride: I64,
+	var dst: List[U8],
+	dstW: I64,
+	dstH: I64,
+	dstStride: I64
+) {
+	let scaleX = if dstW > 1 {
+		(srcW - 1) as F32 / (dstW - 1) as F32
+	} else {
+		0.0 as F32
+	}
+	let scaleY = if dstH > 1 {
+		(srcH - 1) as F32 / (dstH - 1) as F32
+	} else {
+		0.0 as F32
+	}
+	let maxX = srcW - 1
+	let maxY = srcH - 1
+	var dy: I64 = 0
+	for dy < dstH {
+		let syF = dy as F32 * scaleY
+		var sy0 = syF as I64
+		if sy0 < 0 {
+			sy0 = 0
+		}
+		if sy0 > maxY {
+			sy0 = maxY
+		}
+		let sy1 = if sy0 + 1 <= maxY { sy0 + 1 } else { maxY }
+		let fy = syF - sy0 as F32
+		let ify = 1.0 as F32 - fy
+		let sRow0 = sy0 * srcStride
+		let sRow1 = sy1 * srcStride
+		let dRow = dy * dstStride
+		var dx: I64 = 0
+		for dx < dstW {
+			let sxF = dx as F32 * scaleX
+			var sx0 = sxF as I64
+			if sx0 < 0 {
+				sx0 = 0
+			}
+			if sx0 > maxX {
+				sx0 = maxX
+			}
+			let sx1 = if sx0 + 1 <= maxX { sx0 + 1 } else { maxX }
+			let fx = sxF - sx0 as F32
+			let ifx = 1.0 as F32 - fx
+			let w00 = ifx * ify
+			let w10 = fx * ify
+			let w01 = ifx * fy
+			let w11 = fx * fy
+			let o00 = sRow0 + sx0 * 4
+			let o10 = sRow0 + sx1 * 4
+			let o01 = sRow1 + sx0 * 4
+			let o11 = sRow1 + sx1 * 4
+			let doff = dRow + dx * 4
+			var c: I64 = 0
+			for c < 4 {
+				let val = src[o00 + c] as F32 * w00 + src[o10 + c] as F32 * w10 +
+					src[o01 + c] as F32 * w01 + src[o11 + c] as F32 * w11 + 0.5 as F32
+				dst[doff + c] = ClampU8F32(val)
+				c += 1
+			}
+			dx += 1
+		}
+		dy += 1
+	}
+}
+
+fun AbsDiffU8(a: U8, b: U8) -> I64 {
+	let d = a as I64 - b as I64
+	if d < 0 { -d } else { d }
+}
+
+fun AssertWithin1Lsb(t: ^testing.Test, a: Slice[U8], b: Slice[U8], label: String) {
+	t.Equal(a.Len(), b.Len())
+	var i: I64 = 0
+	for i < a.Len() {
+		let diff = AbsDiffU8(a[i], b[i])
+		if diff > 1 {
+			t.Assert(false, "${label}: diff ${diff} > 1 at ${i} (${a[i]} vs ${b[i]})")
+			return
+		}
+		i += 1
+	}
+}
+
+// Placed first per C19 to avoid race-detector allocation accumulation.
+@Test
+fun TestConcurrentDemuxAndColorRace(t: ^testing.Test) {
+	var mux = match Muxer.New(.Mp4) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	let vid = match mux.AddTrack(MediaTrack{
+		id: 1
+		kind: .Video
+		codecTag: "avc1"
+		width: 32
+		height: 16
+	}) {
+		.Ok(id) => id
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	var p: I64 = 0
+	for p < 20 {
+		let data = AllocZeroBytes(16)
+		data[0] = p as U8
+		match mux.WritePacket(MediaPacket{
+			trackId: vid
+			pts: p * 33
+			dts: p * 33
+			duration: 33
+			keyframe: p % 5 == 0
+			data: data
+		}) {
+			.Ok(_) => {}
+			.Err(e) => t.Assert(false, e.ToString())
+		}
+		p += 1
+	}
+	let mp4Bytes = match mux.Finish() {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	let yPlane = AllocZeroBytes(32 * 16)
+	let uPlane = AllocZeroBytes(16 * 8)
+	let vPlane = AllocZeroBytes(16 * 8)
+	var i: I64 = 0
+	for i < yPlane.Len() {
+		yPlane[i] = (i * 7 + 16 & 0xFF) as U8
+		i += 1
+	}
+	i = 0
+	for i < uPlane.Len() {
+		uPlane[i] = 128u8
+		vPlane[i] = 128u8
+		i += 1
+	}
+
+	let tasks: List[Task[Bool]] = []
+	var w: I64 = 0
+	for w < 6 {
+		let mp4Shared = mp4Bytes
+		let yShared = yPlane
+		let uShared = uPlane
+		let vShared = vPlane
+		let task = spawn {
+			var ok = true
+			var dst = AllocZeroBytes(32 * 16 * 4)
+			var iter: I64 = 0
+			for iter < 40 {
+				match Demuxer.Open(mp4Shared.AsSlice()) {
+					.Ok(dmx) => {
+						var d = dmx
+						if d.PacketCount() != 20 {
+							ok = false
+						}
+						var readCount: I64 = 0
+						for true {
+							match d.NextPacket() {
+								.Ok(opt) => match opt {
+									.Some(_) => readCount += 1
+									.None => break
+								}
+								.Err(_) => {
+									ok = false
+									break
+								}
+							}
+						}
+						if readCount != 20 {
+							ok = false
+						}
+					}
+					.Err(_) => ok = false
+				}
+				match Yuv420pToRgbaInto(
+					yShared.AsSlice(),
+					uShared.AsSlice(),
+					vShared.AsSlice(),
+					32,
+					16,
+					32,
+					16,
+					16,
+					var dst,
+					128
+				) {
+					.Ok(_) => {}
+					.Err(_) => ok = false
+				}
+				iter += 1
+			}
+			ok
+		}
+		tasks.Push(task)
+		w += 1
+	}
+	w = 0
+	for w < tasks.Len() {
+		let r = tasks[w].Join()
+		t.Assert(r, "concurrent worker ${w} succeeded")
+		w += 1
+	}
+}
+
+@Test
+fun TestSimdDifferential256Cases(t: ^testing.Test) {
+	let widths: List[I64] = [2, 4, 6, 8, 10, 14, 16, 18, 30, 32, 34, 62, 64, 66, 128]
+	var rng: U64 = 0xDEADBEEF12345678u64
+	var caseIdx: I64 = 0
+	for caseIdx < 256 {
+		let w = widths[caseIdx % widths.Len()]
+		let h = 2 + ((LcgNext(var rng) >> 16u64) % 4u64) as I64 * 2
+		let padY = ((LcgNext(var rng) >> 16u64) % 3u64) as I64 * 4
+		let padU = ((LcgNext(var rng) >> 16u64) % 3u64) as I64 * 2
+		let padV = ((LcgNext(var rng) >> 16u64) % 3u64) as I64 * 2
+		let padDst = ((LcgNext(var rng) >> 16u64) % 3u64) as I64 * 4
+
+		let halfW = w / 2
+		let halfH = h / 2
+		let sY = w + padY
+		let sU = halfW + padU
+		let sV = halfW + padV
+		let sUv = w + padU * 2
+		let sDst = w * 4 + padDst
+
+		let yPlane = AllocZeroBytes(sY * h)
+		let uPlane = AllocZeroBytes(sU * halfH)
+		let vPlane = AllocZeroBytes(sV * halfH)
+		let uvPlane = AllocZeroBytes(sUv * halfH)
+		var i: I64 = 0
+		for i < yPlane.Len() {
+			yPlane[i] = (LcgNext(var rng) >> 56u64) as U8
+			i += 1
+		}
+		i = 0
+		for i < uPlane.Len() {
+			uPlane[i] = (LcgNext(var rng) >> 56u64) as U8
+			i += 1
+		}
+		i = 0
+		for i < vPlane.Len() {
+			vPlane[i] = (LcgNext(var rng) >> 56u64) as U8
+			i += 1
+		}
+		var cy: I64 = 0
+		for cy < halfH {
+			var cx: I64 = 0
+			for cx < halfW {
+				uvPlane[cy * sUv + cx * 2] = uPlane[cy * sU + cx]
+				uvPlane[cy * sUv + cx * 2 + 1] = vPlane[cy * sV + cx]
+				cx += 1
+			}
+			cy += 1
+		}
+
+		// 1. Yuv420pToRgbaInto
+		var gotRgba = AllocZeroBytes(sDst * h)
+		var refRgba = AllocZeroBytes(sDst * h)
+		match Yuv420pToRgbaInto(yPlane.AsSlice(), uPlane.AsSlice(), vPlane.AsSlice(), w, h, sY, sU, sV, var gotRgba, sDst) {
+			.Ok(_) => {}
+			.Err(e) => {
+				t.Assert(false, e.ToString())
+				return
+			}
+		}
+		ScalarYuv420pToRgbaRef(
+			yPlane.AsSlice(),
+			uPlane.AsSlice(),
+			vPlane.AsSlice(),
+			w,
+			h,
+			sY,
+			sU,
+			sV,
+			var refRgba,
+			sDst
+		)
+		AssertWithin1Lsb(t, gotRgba.AsSlice(), refRgba.AsSlice(), "yuv2rgba case ${caseIdx} w=${w}")
+
+		// 2. Nv12ToRgbaInto
+		var gotNv = AllocZeroBytes(sDst * h)
+		var refNv = AllocZeroBytes(sDst * h)
+		match Nv12ToRgbaInto(yPlane.AsSlice(), uvPlane.AsSlice(), w, h, sY, sUv, var gotNv, sDst) {
+			.Ok(_) => {}
+			.Err(e) => {
+				t.Assert(false, e.ToString())
+				return
+			}
+		}
+		ScalarNv12ToRgbaRef(yPlane.AsSlice(), uvPlane.AsSlice(), w, h, sY, sUv, var refNv, sDst)
+		AssertWithin1Lsb(t, gotNv.AsSlice(), refNv.AsSlice(), "nv12rgba case ${caseIdx} w=${w}")
+
+		// 3. RgbaToYuv420pInto
+		var gotY = AllocZeroBytes(sY * h)
+		var gotU = AllocZeroBytes(sU * halfH)
+		var gotV = AllocZeroBytes(sV * halfH)
+		var refY = AllocZeroBytes(sY * h)
+		var refU = AllocZeroBytes(sU * halfH)
+		var refV = AllocZeroBytes(sV * halfH)
+		match RgbaToYuv420pInto(refRgba.AsSlice(), w, h, sDst, var gotY, var gotU, var gotV, sY, sU, sV) {
+			.Ok(_) => {}
+			.Err(e) => {
+				t.Assert(false, e.ToString())
+				return
+			}
+		}
+		ScalarRgbaToYuv420pRef(refRgba.AsSlice(), w, h, sDst, var refY, var refU, var refV, sY, sU, sV)
+		AssertWithin1Lsb(t, gotY.AsSlice(), refY.AsSlice(), "rgba2yuv Y case ${caseIdx} w=${w}")
+		AssertWithin1Lsb(t, gotU.AsSlice(), refU.AsSlice(), "rgba2yuv U case ${caseIdx} w=${w}")
+		AssertWithin1Lsb(t, gotV.AsSlice(), refV.AsSlice(), "rgba2yuv V case ${caseIdx} w=${w}")
+
+		// 4. ResizeRgbaBilinearInto
+		let dstW = if w > 6 { w - 3 } else { w + 3 }
+		let dstH = h + 1
+		let dstRsStride = dstW * 4 + padDst
+		var gotRs = AllocZeroBytes(dstRsStride * dstH)
+		var refRs = AllocZeroBytes(dstRsStride * dstH)
+		match ResizeRgbaBilinearInto(refRgba.AsSlice(), w, h, sDst, var gotRs, dstW, dstH, dstRsStride) {
+			.Ok(_) => {}
+			.Err(e) => {
+				t.Assert(false, e.ToString())
+				return
+			}
+		}
+		ScalarResizeBilinearRef(refRgba.AsSlice(), w, h, sDst, var refRs, dstW, dstH, dstRsStride)
+		AssertWithin1Lsb(t, gotRs.AsSlice(), refRs.AsSlice(), "resize case ${caseIdx} w=${w}")
+		caseIdx += 1
+	}
+}
+
+@Test
+fun TestMp4Stress1000Packets(t: ^testing.Test) {
+	var mux = match Muxer.New(.Mp4) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	let vid = match mux.AddTrack(MediaTrack{
+		id: 1
+		kind: .Video
+		codecTag: "avc1"
+		width: 1920
+		height: 1080
+	}) {
+		.Ok(id) => id
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	var i: I64 = 0
+	var totalBytes: I64 = 0
+	for i < 1000 {
+		let pay: List[U8] = [i as U8, (i >> 8) as U8, 0xAAu8, 0x55u8]
+		totalBytes += pay.Len()
+		match mux.WritePacket(MediaPacket{
+			trackId: vid
+			pts: i * 33
+			dts: i * 33
+			duration: 33
+			keyframe: i % 30 == 0
+			data: pay
+		}) {
+			.Ok(_) => {}
+			.Err(e) => {
+				t.Assert(false, e.ToString())
+				return
+			}
+		}
+		i += 1
+	}
+	let mp4 = match mux.Finish() {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	var dmx = match Demuxer.Open(mp4.AsSlice()) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	t.Equal(dmx.PacketCount(), 1000)
+	var sum: I64 = 0
+	var count: I64 = 0
+	for true {
+		match dmx.NextPacket() {
+			.Ok(opt) => match opt {
+				.Some(pkt) => {
+					sum += pkt.data.Len()
+					count += 1
+				}
+				.None => break
+			}
+			.Err(e) => {
+				t.Assert(false, e.ToString())
+				return
+			}
+		}
+	}
+	t.Equal(count, 1000)
+	t.Equal(sum, totalBytes)
+}

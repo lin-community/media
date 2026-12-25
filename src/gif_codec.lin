@@ -1,0 +1,496 @@
+//! GIF87a / GIF89a animated image demuxer and muxer with 12-bit LZW codec.
+//!
+//! Enforces `maxFrameWidth`, `maxFrameHeight`, `maxFramePixels`, `maxAnimFrames`, and strict
+//! 4096-entry LZW dictionary bounds against decompression bombs.
+
+const GIF_MAX_LZW_CODES: I64 = 4096
+
+struct GifParseResult {
+	tracks: List[MediaTrack]
+	packets: List[MediaPacket]
+}
+
+fun ReadGifSubBlocks(data: Slice[U8], startOff: I64, limits: MediaLimits) -> struct(List[U8], I64) ! MediaError {
+	let n = data.Len()
+	let out: List[U8] = []
+	var off = startOff
+	for off < n {
+		let blockLen = data[off] as I64
+		off += 1
+		if blockLen == 0 {
+			return .Ok(.(out, off))
+		}
+		if blockLen > n - off {
+			return .Err(ErrAt(.Truncated, "GIF sub-block truncated", off))
+		}
+		if out.Len() + blockLen > limits.maxPacketBytes {
+			return .Err(ErrAt(.LimitExceeded, "GIF sub-block data exceeds maxPacketBytes", off))
+		}
+		out.AppendSlice(data[off..off + blockLen])
+		off += blockLen
+	}
+	.Err(ErrAt(.Truncated, "GIF sub-block missing terminator", off))
+}
+
+fun SkipGifSubBlocks(data: Slice[U8], startOff: I64) -> I64 ! MediaError {
+	let n = data.Len()
+	var off = startOff
+	for off < n {
+		let blockLen = data[off] as I64
+		off += 1
+		if blockLen == 0 {
+			return .Ok(off)
+		}
+		if blockLen > n - off {
+			return .Err(ErrAt(.Truncated, "GIF extension sub-block truncated", off))
+		}
+		off += blockLen
+	}
+	.Err(ErrAt(.Truncated, "GIF extension missing terminator", off))
+}
+
+/// Decodes a GIF LZW stream into `expectedPixels` palette indices.
+fun GifLzwDecode(lzwData: Slice[U8], minCodeSize: I64, expectedPixels: I64) -> List[U8] ! MediaError {
+	if minCodeSize < 2 || minCodeSize > 8 {
+		return .Err(ErrNew(.CorruptStream, "GIF LZW minCodeSize out of range [2..8]"))
+	}
+	let clearCode = 1 << minCodeSize
+	let endCode = clearCode + 1
+	var codeSize = minCodeSize + 1
+	var nextCode = endCode + 1
+
+	let prefix: List[I64] = List[I64].WithCapacity(GIF_MAX_LZW_CODES)
+	let suffix: List[U8] = List[U8].WithCapacity(GIF_MAX_LZW_CODES)
+	let stack: List[U8] = List[U8].WithCapacity(GIF_MAX_LZW_CODES)
+	var init: I64 = 0
+	for init < GIF_MAX_LZW_CODES {
+		prefix.Push(-1)
+		suffix.Push(if init < clearCode { init as U8 } else { 0u8 })
+		init += 1
+	}
+
+	let out: List[U8] = List[U8].WithCapacity(expectedPixels)
+	var bitPos: I64 = 0
+	let totalBits = lzwData.Len() * 8
+	var prevCode: I64 = -1
+	var firstByte: U8 = 0u8
+
+	for bitPos + codeSize <= totalBits {
+		// Read `codeSize` LSB-first bits.
+		var code: I64 = 0
+		var b: I64 = 0
+		for b < codeSize {
+			let byteIdx = (bitPos + b) >> 3
+			let bitIdx = bitPos + b & 7
+			let bit = ((lzwData[byteIdx] as I64) >> bitIdx) & 1
+			code = code | (bit << b)
+			b += 1
+		}
+		bitPos += codeSize
+
+		if code == clearCode {
+			codeSize = minCodeSize + 1
+			nextCode = endCode + 1
+			prevCode = -1
+			continue
+		}
+		if code == endCode {
+			break
+		}
+		if code > nextCode || code >= GIF_MAX_LZW_CODES {
+			return .Err(ErrNew(.CorruptStream, "GIF LZW code out of dictionary bounds"))
+		}
+
+		stack.Clear()
+		var cur = code
+		if cur == nextCode {
+			if prevCode < 0 {
+				return .Err(ErrNew(.CorruptStream, "GIF LZW invalid first code"))
+			}
+			stack.Push(firstByte)
+			cur = prevCode
+		}
+		var steps: I64 = 0
+		for cur >= clearCode {
+			if steps >= GIF_MAX_LZW_CODES || cur >= GIF_MAX_LZW_CODES {
+				return .Err(ErrNew(.CorruptStream, "GIF LZW dictionary cycle detected"))
+			}
+			stack.Push(suffix[cur])
+			cur = prefix[cur]
+			steps += 1
+		}
+		firstByte = suffix[cur]
+		stack.Push(firstByte)
+
+		// Emit in forward order.
+		var si = stack.Len() - 1
+		for si >= 0 {
+			if out.Len() >= expectedPixels {
+				break
+			}
+			out.Push(stack[si])
+			si -= 1
+		}
+
+		if prevCode >= 0 && nextCode < GIF_MAX_LZW_CODES {
+			prefix[nextCode] = prevCode
+			suffix[nextCode] = firstByte
+			nextCode += 1
+			if nextCode == (1 << codeSize) && codeSize < 12 {
+				codeSize += 1
+			}
+		}
+		prevCode = code
+	}
+	.Ok(out)
+}
+
+/// Encodes palette indices using fixed-width/clear-safe GIF LZW (`minCodeSize = 8`).
+fun GifLzwEncode(indices: Slice[U8]) -> List[U8] {
+	let clearCode: I64 = 256
+	let endCode: I64 = 257
+	let codeSize: I64 = 9
+	let out: List[U8] = List[U8].WithCapacity(indices.Len() + 16)
+	var bitBuf: I64 = 0
+	var bitCount: I64 = 0
+
+	// Emit clear code.
+	bitBuf = bitBuf | (clearCode << bitCount)
+	bitCount += codeSize
+	for bitCount >= 8 {
+		out.Push((bitBuf & 0xFF) as U8)
+		bitBuf = bitBuf >> 8
+		bitCount -= 8
+	}
+
+	var countSinceClear: I64 = 0
+	var i: I64 = 0
+	for i < indices.Len() {
+		let sym = indices[i] as I64
+		bitBuf = bitBuf | (sym << bitCount)
+		bitCount += codeSize
+		for bitCount >= 8 {
+			out.Push((bitBuf & 0xFF) as U8)
+			bitBuf = bitBuf >> 8
+			bitCount -= 8
+		}
+		countSinceClear += 1
+		// Keep decoder dictionary strictly inside 9-bit code space.
+		if countSinceClear >= 240 {
+			bitBuf = bitBuf | (clearCode << bitCount)
+			bitCount += codeSize
+			for bitCount >= 8 {
+				out.Push((bitBuf & 0xFF) as U8)
+				bitBuf = bitBuf >> 8
+				bitCount -= 8
+			}
+			countSinceClear = 0
+		}
+		i += 1
+	}
+
+	bitBuf = bitBuf | (endCode << bitCount)
+	bitCount += codeSize
+	for bitCount > 0 {
+		out.Push((bitBuf & 0xFF) as U8)
+		bitBuf = bitBuf >> 8
+		bitCount -= 8
+	}
+	out
+}
+
+/// Builds a 256-entry RGB 3-3-2 palette (768 bytes).
+fun BuildRgb332Palette() -> List[U8] {
+	let pal: List[U8] = List[U8].WithCapacity(768)
+	var i: I64 = 0
+	for i < 256 {
+		let r = ((i >> 5) & 0x07) * 255 / 7
+		let g = ((i >> 2) & 0x07) * 255 / 7
+		let b = (i & 0x03) * 255 / 3
+		pal.Push(r as U8)
+		pal.Push(g as U8)
+		pal.Push(b as U8)
+		i += 1
+	}
+	pal
+}
+
+fun ParseGif(data: Slice[U8], limits: MediaLimits) -> GifParseResult ! MediaError {
+	let n = data.Len()
+	if n < 14 {
+		return .Err(ErrNew(.Truncated, "GIF header truncated"))
+	}
+	if data[0] != 0x47u8 || data[1] != 0x49u8 || data[2] != 0x46u8 || data[3] != 0x38u8 ||
+			(data[4] != 0x37u8 && data[4] != 0x39u8) || data[5] != 0x61u8 {
+		return .Err(ErrNew(.InvalidFormat, "invalid GIF87a/89a signature"))
+	}
+	let canvasW = ReadU16LE(data, 6)
+	let canvasH = ReadU16LE(data, 8)
+	match ValidateFrameDims(canvasW, canvasH, limits, false) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(e)
+	}
+	let packed = data[10] as I64
+	let hasGct = (packed & 0x80) != 0
+	var off: I64 = 13
+	var gctStart: I64 = -1
+	var gctCount: I64 = 0
+	if hasGct {
+		gctCount = 1 << ((packed & 0x07) + 1)
+		let gctBytes = gctCount * 3
+		if gctBytes > n - off {
+			return .Err(ErrAt(.Truncated, "GIF global color table truncated", off))
+		}
+		gctStart = off
+		off += gctBytes
+	}
+
+	var curDelayMs: I64 = 100
+	var curTransIdx: I64 = -1
+	var curPts: I64 = 0
+	var loopCount: I64 = 0
+	let packets: List[MediaPacket] = []
+
+	for off < n {
+		let sep = data[off] as I64
+		off += 1
+		if sep == 0x3B {
+			break // Trailer
+		}
+		if sep == 0x21 {
+			if off >= n {
+				return .Err(ErrAt(.Truncated, "GIF extension label missing", off))
+			}
+			let label = data[off] as I64
+			off += 1
+			if label == 0xF9 {
+				if off + 6 > n {
+					return .Err(ErrAt(.Truncated, "GIF GCE truncated", off))
+				}
+				let blockSize = data[off] as I64
+				if blockSize == 4 {
+					let gceFlags = data[off + 1] as I64
+					let delayCs = ReadU16LE(data, off + 2)
+					curDelayMs = delayCs * 10
+					if (gceFlags & 0x01) != 0 {
+						curTransIdx = data[off + 4] as I64
+					} else {
+						curTransIdx = -1
+					}
+				}
+				off = match SkipGifSubBlocks(data, off) {
+					.Ok(o) => o
+					.Err(e) => return .Err(e)
+				}
+			} else if label == 0xFF {
+				let appRes = match ReadGifSubBlocks(data, off, limits) {
+					.Ok(r) => r
+					.Err(e) => return .Err(e)
+				}
+				let app = appRes.0
+				off = appRes.1
+				if app.Len() >= 14 && app[0] == 0x4Eu8 && app[1] == 0x45u8 && app[2] == 0x54u8 && app[3] == 0x53u8 {
+					loopCount = ReadU16LE(app.AsSlice(), 12)
+				}
+			} else {
+				off = match SkipGifSubBlocks(data, off) {
+					.Ok(o) => o
+					.Err(e) => return .Err(e)
+				}
+			}
+		} else if sep == 0x2C {
+			if packets.Len() >= limits.maxAnimFrames || packets.Len() >= limits.maxPackets {
+				return .Err(ErrAt(.LimitExceeded, "GIF frame count exceeds maxAnimFrames", off))
+			}
+			if n - off < 10 {
+				return .Err(ErrAt(.Truncated, "GIF image descriptor truncated", off))
+			}
+			let left = ReadU16LE(data, off)
+			let top = ReadU16LE(data, off + 2)
+			let w = ReadU16LE(data, off + 4)
+			let h = ReadU16LE(data, off + 6)
+			let fPacked = data[off + 8] as I64
+			_ = left
+			_ = top
+			let pixels = match ValidateFrameDims(w, h, limits, false) {
+				.Ok(px) => px
+				.Err(e) => return .Err(e)
+			}
+			off += 9
+			var palStart = gctStart
+			var palCount = gctCount
+			if (fPacked & 0x80) != 0 {
+				palCount = 1 << ((fPacked & 0x07) + 1)
+				let lctBytes = palCount * 3
+				if lctBytes > n - off {
+					return .Err(ErrAt(.Truncated, "GIF local color table truncated", off))
+				}
+				palStart = off
+				off += lctBytes
+			}
+			if off >= n {
+				return .Err(ErrAt(.Truncated, "GIF LZW minCodeSize missing", off))
+			}
+			let minCodeSize = data[off] as I64
+			off += 1
+			let lzwRes = match ReadGifSubBlocks(data, off, limits) {
+				.Ok(r) => r
+				.Err(e) => return .Err(e)
+			}
+			let lzw = lzwRes.0
+			off = lzwRes.1
+			let indices = match GifLzwDecode(lzw.AsSlice(), minCodeSize, pixels) {
+				.Ok(idx) => idx
+				.Err(e) => return .Err(e)
+			}
+			let rgba = AllocZeroBytes(pixels * 4)
+			var p: I64 = 0
+			for p < pixels {
+				let idx = if p < indices.Len() {
+					indices[p] as I64
+				} else {
+					0
+				}
+				let doff = p * 4
+				if idx == curTransIdx {
+					rgba[doff] = 0u8
+					rgba[doff + 1] = 0u8
+					rgba[doff + 2] = 0u8
+					rgba[doff + 3] = 0u8
+				} else if palStart >= 0 && idx < palCount {
+					let po = palStart + idx * 3
+					rgba[doff] = data[po]
+					rgba[doff + 1] = data[po + 1]
+					rgba[doff + 2] = data[po + 2]
+					rgba[doff + 3] = 255u8
+				} else {
+					rgba[doff + 3] = 255u8
+				}
+				p += 1
+			}
+			packets.Push(MediaPacket{
+				trackId: 1
+				pts: curPts
+				dts: curPts
+				duration: curDelayMs
+				keyframe: true
+				data: rgba
+			})
+			curPts += curDelayMs
+		} else {
+			return .Err(ErrAt(.InvalidFormat, "unexpected GIF block introducer", off - 1))
+		}
+	}
+
+	let tracks: List[MediaTrack] = [
+		MediaTrack{
+			id: 1
+			kind: .Video
+			codecTag: "gif "
+			timebaseNum: 1
+			timebaseDen: 1000
+			width: canvasW
+			height: canvasH
+			durationTicks: loopCount
+		}
+	]
+	.Ok(GifParseResult{ tracks: tracks; packets: packets })
+}
+
+fun MuxGif(tracks: List[MediaTrack], packets: List[MediaPacket], limits: MediaLimits) -> List[U8] ! MediaError {
+	if tracks.Len() == 0 {
+		return .Err(ErrNew(.InvalidArgument, "GIF mux requires a video track"))
+	}
+	let tr = tracks[0]
+	let pixels = match ValidateFrameDims(tr.width, tr.height, limits, false) {
+		.Ok(px) => px
+		.Err(e) => return .Err(e)
+	}
+	if packets.Len() > limits.maxAnimFrames {
+		return .Err(ErrNew(.LimitExceeded, "GIF frame count exceeds maxAnimFrames"))
+	}
+	var out: List[U8] = List[U8].WithCapacity(1024 + packets.Len() * pixels)
+	// Header: GIF89a.
+	out.Push(0x47u8)
+	out.Push(0x49u8)
+	out.Push(0x46u8)
+	out.Push(0x38u8)
+	out.Push(0x39u8)
+	out.Push(0x61u8)
+	PushU16LE(var out, tr.width)
+	PushU16LE(var out, tr.height)
+	out.Push(0xF7u8) // GCT flag, color res 8, 256 entries
+	out.Push(0u8)
+	out.Push(0u8)
+	let pal = BuildRgb332Palette()
+	out.AppendSlice(pal.AsSlice())
+
+	// Netscape 2.0 loop extension.
+	out.Push(0x21u8)
+	out.Push(0xFFu8)
+	out.Push(0x0Bu8)
+	let ns = "NETSCAPE2.0"
+	out.AppendSlice(ns.Bytes())
+	out.Push(0x03u8)
+	out.Push(0x01u8)
+	PushU16LE(var out, tr.durationTicks & 0xFFFF)
+	out.Push(0x00u8)
+
+	var i: I64 = 0
+	for i < packets.Len() {
+		let pkt = packets[i]
+		if pkt.data.Len() != pixels * 4 {
+			return .Err(ErrNew(.InvalidArgument, "GIF packet must contain width * height * 4 RGBA bytes"))
+		}
+		// GCE.
+		out.Push(0x21u8)
+		out.Push(0xF9u8)
+		out.Push(0x04u8)
+		out.Push(0x04u8) // dispose = none
+		let delayCs = if pkt.duration >= 0 {
+			pkt.duration / 10
+		} else {
+			10
+		}
+		PushU16LE(var out, delayCs)
+		out.Push(0u8)
+		out.Push(0u8)
+
+		// Image descriptor.
+		out.Push(0x2Cu8)
+		PushU16LE(var out, 0)
+		PushU16LE(var out, 0)
+		PushU16LE(var out, tr.width)
+		PushU16LE(var out, tr.height)
+		out.Push(0u8)
+
+		// Quantize RGBA -> RGB332 palette index.
+		let indices: List[U8] = List[U8].WithCapacity(pixels)
+		var p: I64 = 0
+		for p < pixels {
+			let o = p * 4
+			let r = (pkt.data[o] as I64 * 7 + 127) / 255
+			let g = (pkt.data[o + 1] as I64 * 7 + 127) / 255
+			let b = (pkt.data[o + 2] as I64 * 3 + 127) / 255
+			indices.Push(((r << 5) | (g << 2) | b) as U8)
+			p += 1
+		}
+		let lzw = GifLzwEncode(indices.AsSlice())
+		out.Push(8u8) // LZW min code size
+		var pos: I64 = 0
+		for pos < lzw.Len() {
+			let rem = lzw.Len() - pos
+			let chunk = if rem > 255 { 255 } else { rem }
+			out.Push(chunk as U8)
+			out.AppendSlice(lzw[pos..pos + chunk])
+			pos += chunk
+		}
+		out.Push(0u8) // sub-block terminator
+		i += 1
+	}
+	out.Push(0x3Bu8) // trailer
+	if out.Len() > limits.maxInputBytes {
+		return .Err(ErrNew(.LimitExceeded, "GIF output exceeds maxInputBytes"))
+	}
+	.Ok(out)
+}

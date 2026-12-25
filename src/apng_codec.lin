@@ -1,0 +1,311 @@
+//! APNG (Animated PNG) chunk demuxer and muxer (`IHDR`, `acTL`, `fcTL`, `IDAT`, `fdAT`, `IEND`).
+//!
+//! Uses `image.EncodePng` when muxing raw RGBA frames and verifies PNG chunk CRC-32 values.
+
+import image
+
+struct ApngParseResult {
+	tracks: List[MediaTrack]
+	packets: List[MediaPacket]
+}
+
+fun ApngCrc32(typeBytes: Slice[U8], payload: Slice[U8]) -> I64 {
+	var crc: U32 = 0xFFFFFFFFu32
+	var i: I64 = 0
+	for i < typeBytes.Len() {
+		crc = crc ^ (typeBytes[i] as U32)
+		var b: I64 = 0
+		for b < 8 {
+			if (crc & 1u32) != 0u32 {
+				crc = (crc >> 1u32) ^ 0xEDB88320u32
+			} else {
+				crc = crc >> 1u32
+			}
+			b += 1
+		}
+		i += 1
+	}
+	i = 0
+	for i < payload.Len() {
+		crc = crc ^ (payload[i] as U32)
+		var b: I64 = 0
+		for b < 8 {
+			if (crc & 1u32) != 0u32 {
+				crc = (crc >> 1u32) ^ 0xEDB88320u32
+			} else {
+				crc = crc >> 1u32
+			}
+			b += 1
+		}
+		i += 1
+	}
+	(crc ^ 0xFFFFFFFFu32) as I64
+}
+
+fun PushPngChunk(var out: List[U8], tag: String, payload: Slice[U8]) {
+	PushU32BE(var out, payload.Len())
+	let tb = tag.Bytes()
+	out.AppendSlice(tb)
+	if payload.Len() > 0 {
+		out.AppendSlice(payload)
+	}
+	let crc = ApngCrc32(tb, payload)
+	PushU32BE(var out, crc)
+}
+
+fun PushPngSignature(var out: List[U8]) {
+	out.Push(0x89u8)
+	out.Push(0x50u8)
+	out.Push(0x4Eu8)
+	out.Push(0x47u8)
+	out.Push(0x0Du8)
+	out.Push(0x0Au8)
+	out.Push(0x1Au8)
+	out.Push(0x0Au8)
+}
+
+fun ExtractPngIdatPayload(pngBytes: Slice[U8]) -> List[U8] ! MediaError {
+	let n = pngBytes.Len()
+	if n < 33 {
+		return .Err(ErrNew(.CodecBridgeError, "encoded PNG too short"))
+	}
+	let idat: List[U8] = []
+	var off: I64 = 8
+	for off + 12 <= n {
+		let cLen = ReadU32BE(pngBytes, off)
+		if cLen < 0 || cLen > n - off - 12 {
+			return .Err(ErrAt(.CorruptStream, "PNG chunk length out of bounds", off))
+		}
+		if MatchFourCC(pngBytes, off + 4, 0x49u8, 0x44u8, 0x41u8, 0x54u8) {
+			idat.AppendSlice(pngBytes[off + 8..off + 8 + cLen])
+		}
+		off += 12 + cLen
+	}
+	.Ok(idat)
+}
+
+fun ParseApng(data: Slice[U8], limits: MediaLimits) -> ApngParseResult ! MediaError {
+	let n = data.Len()
+	if n < 33 {
+		return .Err(ErrNew(.Truncated, "APNG input too short"))
+	}
+	if data[0] != 0x89u8 || data[1] != 0x50u8 || data[2] != 0x4Eu8 || data[3] != 0x47u8 ||
+			data[4] != 0x0Du8 || data[5] != 0x0Au8 || data[6] != 0x1Au8 || data[7] != 0x0Au8 {
+		return .Err(ErrNew(.InvalidFormat, "invalid PNG/APNG signature"))
+	}
+	var canvasW: I64 = 0
+	var canvasH: I64 = 0
+	var numFrames: I64 = 0
+	var numPlays: I64 = 0
+	var hasActl = false
+	var off: I64 = 8
+	let packets: List[MediaPacket] = []
+	var curBuf: List[U8] = []
+	var curDur: I64 = 100
+	var curPts: I64 = 0
+	var hasFrame = false
+
+	for off + 12 <= n {
+		let cLen = ReadU32BE(data, off)
+		if cLen < 0 || cLen > n - off - 12 {
+			return .Err(ErrAt(.Truncated, "APNG chunk extends past EOF", off))
+		}
+		let tOff = off + 4
+		let pOff = off + 8
+		let pEnd = pOff + cLen
+		let expectedCrc = ReadU32BE(data, pEnd)
+		let actualCrc = ApngCrc32(data[tOff..tOff + 4], data[pOff..pEnd])
+		if actualCrc != expectedCrc {
+			return .Err(ErrAt(.CorruptStream, "APNG chunk CRC-32 mismatch", off))
+		}
+
+		if MatchFourCC(data, tOff, 0x49u8, 0x48u8, 0x44u8, 0x52u8) {
+			if cLen < 13 {
+				return .Err(ErrAt(.InvalidFormat, "APNG IHDR truncated", pOff))
+			}
+			canvasW = ReadU32BE(data, pOff)
+			canvasH = ReadU32BE(data, pOff + 4)
+			match ValidateFrameDims(canvasW, canvasH, limits, false) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(e)
+			}
+		} else if MatchFourCC(data, tOff, 0x61u8, 0x63u8, 0x54u8, 0x4Cu8) {
+			if cLen != 8 {
+				return .Err(ErrAt(.InvalidFormat, "APNG acTL length must be 8", pOff))
+			}
+			numFrames = ReadU32BE(data, pOff)
+			numPlays = ReadU32BE(data, pOff + 4)
+			if numFrames > limits.maxAnimFrames {
+				return .Err(ErrAt(.LimitExceeded, "APNG numFrames exceeds maxAnimFrames", pOff))
+			}
+			hasActl = true
+		} else if MatchFourCC(data, tOff, 0x66u8, 0x63u8, 0x54u8, 0x4Cu8) {
+			if hasFrame {
+				if packets.Len() >= limits.maxAnimFrames || packets.Len() >= limits.maxPackets {
+					return .Err(ErrAt(.LimitExceeded, "APNG frame count exceeds maxAnimFrames", off))
+				}
+				packets.Push(MediaPacket{
+					trackId: 1
+					pts: curPts
+					dts: curPts
+					duration: curDur
+					keyframe: true
+					data: curBuf
+				})
+				curPts += curDur
+				curBuf = []
+			}
+			if cLen != 26 {
+				return .Err(ErrAt(.InvalidFormat, "APNG fcTL length must be 26", pOff))
+			}
+			let fw = ReadU32BE(data, pOff + 4)
+			let fh = ReadU32BE(data, pOff + 8)
+			let fx = ReadU32BE(data, pOff + 12)
+			let fy = ReadU32BE(data, pOff + 16)
+			if fw <= 0 || fh <= 0 || fx < 0 || fy < 0 || fx + fw > canvasW || fy + fh > canvasH {
+				return .Err(ErrAt(.InvalidFormat, "APNG fcTL region outside canvas", pOff))
+			}
+			let delayNum = ReadU16BE(data, pOff + 20)
+			var delayDen = ReadU16BE(data, pOff + 22)
+			if delayDen == 0 {
+				delayDen = 100
+			}
+			curDur = delayNum * 1000 / delayDen
+			hasFrame = true
+		} else if MatchFourCC(data, tOff, 0x49u8, 0x44u8, 0x41u8, 0x54u8) {
+			if curBuf.Len() + cLen > limits.maxPacketBytes {
+				return .Err(ErrAt(.LimitExceeded, "APNG IDAT exceeds maxPacketBytes", pOff))
+			}
+			curBuf.AppendSlice(data[pOff..pEnd])
+			hasFrame = true
+		} else if MatchFourCC(data, tOff, 0x66u8, 0x64u8, 0x41u8, 0x54u8) {
+			if cLen < 4 {
+				return .Err(ErrAt(.InvalidFormat, "APNG fdAT missing sequence number", pOff))
+			}
+			let payLen = cLen - 4
+			if curBuf.Len() + payLen > limits.maxPacketBytes {
+				return .Err(ErrAt(.LimitExceeded, "APNG fdAT exceeds maxPacketBytes", pOff))
+			}
+			curBuf.AppendSlice(data[pOff + 4..pEnd])
+			hasFrame = true
+		} else if MatchFourCC(data, tOff, 0x49u8, 0x45u8, 0x4Eu8, 0x44u8) {
+			break
+		}
+		off = pEnd + 4
+	}
+	if !hasActl {
+		return .Err(ErrNew(.InvalidFormat, "APNG missing acTL chunk"))
+	}
+	if hasFrame {
+		packets.Push(MediaPacket{
+			trackId: 1
+			pts: curPts
+			dts: curPts
+			duration: curDur
+			keyframe: true
+			data: curBuf
+		})
+	}
+	let tracks: List[MediaTrack] = [
+		MediaTrack{
+			id: 1
+			kind: .Video
+			codecTag: "apng"
+			timebaseNum: 1
+			timebaseDen: 1000
+			width: canvasW
+			height: canvasH
+			durationTicks: numPlays
+		}
+	]
+	.Ok(ApngParseResult{ tracks: tracks; packets: packets })
+}
+
+fun MuxApng(tracks: List[MediaTrack], packets: List[MediaPacket], limits: MediaLimits) -> List[U8] ! MediaError {
+	if tracks.Len() == 0 {
+		return .Err(ErrNew(.InvalidArgument, "APNG mux requires a video track"))
+	}
+	let tr = tracks[0]
+	let pixels = match ValidateFrameDims(tr.width, tr.height, limits, false) {
+		.Ok(px) => px
+		.Err(e) => return .Err(e)
+	}
+	if packets.Len() == 0 {
+		return .Err(ErrNew(.InvalidArgument, "APNG mux requires at least one frame"))
+	}
+	if packets.Len() > limits.maxAnimFrames {
+		return .Err(ErrNew(.LimitExceeded, "APNG frame count exceeds maxAnimFrames"))
+	}
+	var out: List[U8] = List[U8].WithCapacity(256 + packets.Len() * 128)
+	PushPngSignature(var out)
+
+	// IHDR (RGBA 8-bit).
+	var ihdr: List[U8] = []
+	PushU32BE(var ihdr, tr.width)
+	PushU32BE(var ihdr, tr.height)
+	ihdr.Push(8u8) // bit depth
+	ihdr.Push(6u8) // color type RGBA
+	ihdr.Push(0u8) // compression
+	ihdr.Push(0u8) // filter
+	ihdr.Push(0u8) // interlace
+	PushPngChunk(var out, "IHDR", ihdr.AsSlice())
+
+	// acTL.
+	var actl: List[U8] = []
+	PushU32BE(var actl, packets.Len())
+	PushU32BE(var actl, tr.durationTicks)
+	PushPngChunk(var out, "acTL", actl.AsSlice())
+
+	var seq: I64 = 0
+	var i: I64 = 0
+	for i < packets.Len() {
+		let pkt = packets[i]
+		var fctl: List[U8] = []
+		PushU32BE(var fctl, seq)
+		seq += 1
+		PushU32BE(var fctl, tr.width)
+		PushU32BE(var fctl, tr.height)
+		PushU32BE(var fctl, 0) // x_offset
+		PushU32BE(var fctl, 0) // y_offset
+		let delayMs = if pkt.duration >= 0 { pkt.duration } else { 100 }
+		PushU16BE(var fctl, delayMs & 0xFFFF)
+		PushU16BE(var fctl, 1000)
+		fctl.Push(0u8) // dispose_op = none
+		fctl.Push(0u8) // blend_op = source
+		PushPngChunk(var out, "fcTL", fctl.AsSlice())
+
+		// If payload is raw RGBA, compress via image.EncodePng; otherwise embed payload verbatim.
+		var idatPayload: List[U8] = pkt.data
+		if pkt.data.Len() == pixels * 4 {
+			let img = match image.Image.FromPixels(tr.width, tr.height, pkt.data) {
+				.Ok(im) => im
+				.Err(msg) => return .Err(ErrNew(.CodecBridgeError, msg))
+			}
+			let pngBytes = match image.EncodePng(img) {
+				.Ok(b) => b
+				.Err(msg) => return .Err(ErrNew(.CodecBridgeError, msg))
+			}
+			idatPayload = match ExtractPngIdatPayload(pngBytes.AsSlice()) {
+				.Ok(p) => p
+				.Err(e) => return .Err(e)
+			}
+		}
+		if i == 0 {
+			PushPngChunk(var out, "IDAT", idatPayload.AsSlice())
+		} else {
+			var fdat: List[U8] = List[U8].WithCapacity(4 + idatPayload.Len())
+			PushU32BE(var fdat, seq)
+			seq += 1
+			fdat.AppendSlice(idatPayload.AsSlice())
+			PushPngChunk(var out, "fdAT", fdat.AsSlice())
+		}
+		i += 1
+	}
+
+	let empty: List[U8] = []
+	PushPngChunk(var out, "IEND", empty.AsSlice())
+	if out.Len() > limits.maxInputBytes {
+		return .Err(ErrNew(.LimitExceeded, "APNG output exceeds maxInputBytes"))
+	}
+	.Ok(out)
+}

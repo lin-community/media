@@ -1,0 +1,13 @@
+[package]
+name = "media"
+version = "0.1.0"
+lin = ">=0.21.3"
+entry = "src"
+description = "Pure-Lin Sans-IO media container demuxer/muxer (MP4, WebM, FLV, MPEG-TS, GIF, APNG), SIMD color conversion (YUV420p/NV12/RGBA), and pixel filter pipeline."
+description_zh = "纯 Lin 无 IO 媒体容器解复用/复用库（MP4、WebM、FLV、MPEG-TS、GIF、APNG），内置 SIMD 色彩空间互转（YUV420p/NV12/RGBA）与像素滤镜链。"
+license = "Apache-2.0"
+
+[dependencies]
+image = { pkg = "lin-community/image", version = ">=0.2.3" }
+audio = { pkg = "lin-community/audio", version = ">=0.1.8" }
+mp3 = { pkg = "lin-community/mp3", version = ">=0.1.3" }

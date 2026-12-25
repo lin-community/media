@@ -1,0 +1,717 @@
+@file:When(BuildTarget.IS_TEST)
+
+import audio
+import image
+import std.testing
+
+fun MakeBytes(len: I64, seed: I64) -> List[U8] {
+	let out: List[U8] = List[U8].WithCapacity(len)
+	var i: I64 = 0
+	for i < len {
+		out.Push((i * 37 + seed * 13 & 0xFF) as U8)
+		i += 1
+	}
+	out
+}
+
+fun AssertBytesEq(t: ^testing.Test, actual: Slice[U8], expected: Slice[U8], label: String) {
+	t.Assert(actual.Len() == expected.Len(), "${label}: length mismatch ${actual.Len()} != ${expected.Len()}")
+	if actual.Len() != expected.Len() {
+		return
+	}
+	var i: I64 = 0
+	for i < actual.Len() {
+		if actual[i] != expected[i] {
+			t.Assert(false, "${label}: byte mismatch at ${i}: ${actual[i]} != ${expected[i]}")
+			return
+		}
+		i += 1
+	}
+}
+
+fun FormatTag(f: MediaContainerFormat) -> I64 {
+	match f {
+		.Mp4 => 0
+		.WebM => 1
+		.Flv => 2
+		.MpegTs => 3
+		.Gif => 4
+		.Apng => 5
+	}
+}
+
+fun AssertFormat(t: ^testing.Test, got: ?MediaContainerFormat, want: MediaContainerFormat, label: String) {
+	match got {
+		.None => t.Assert(false, "${label}: expected format, got None")
+		.Some(f) => t.Assert(FormatTag(f) == FormatTag(want), "${label}: format mismatch")
+	}
+}
+
+@Test
+fun TestMp4RoundTrip(t: ^testing.Test) {
+	var mux = match Muxer.New(.Mp4) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	let vid = match mux.AddTrack(MediaTrack{
+		id: 1
+		kind: .Video
+		codecTag: "avc1"
+		timebaseNum: 1
+		timebaseDen: 90000
+		width: 320
+		height: 240
+	}) {
+		.Ok(id) => id
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	let aid = match mux.AddTrack(MediaTrack{
+		id: 2
+		kind: .Audio
+		codecTag: "mp4a"
+		timebaseNum: 1
+		timebaseDen: 48000
+		sampleRate: 48000
+		channels: 2
+	}) {
+		.Ok(id) => id
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	let p0 = MakeBytes(40, 1)
+	let p1 = MakeBytes(28, 2)
+	let p2 = MakeBytes(16, 3)
+	match mux.WritePacket(MediaPacket{
+		trackId: vid
+		pts: 3000
+		dts: 0
+		duration: 3000
+		keyframe: true
+		data: p0
+	}) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	match mux.WritePacket(MediaPacket{
+		trackId: vid
+		pts: 6000
+		dts: 3000
+		duration: 3000
+		keyframe: false
+		data: p1
+	}) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	match mux.WritePacket(MediaPacket{
+		trackId: aid
+		pts: 0
+		dts: 0
+		duration: 1024
+		keyframe: true
+		data: p2
+	}) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	let bytes = match mux.Finish() {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	AssertFormat(t, DetectContainerFormat(bytes.AsSlice()), .Mp4, "mp4 detect")
+	var dmx = match Demuxer.Open(bytes.AsSlice()) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	let tracks = dmx.Tracks()
+	t.Equal(tracks.Len(), 2)
+	t.Equal(tracks[0].width, 320)
+	t.Equal(tracks[0].height, 240)
+	t.Equal(tracks[1].sampleRate, 48000)
+	t.Equal(tracks[1].channels, 2)
+	t.Equal(dmx.PacketCount(), 3)
+
+	let r0 = match dmx.NextPacket() {
+		.Ok(opt) => opt
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	match r0 {
+		.Some(pkt) => {
+			t.Equal(pkt.trackId, vid)
+			t.Equal(pkt.pts, 3000)
+			t.Equal(pkt.dts, 0)
+			t.Assert(pkt.keyframe, "mp4 kf0")
+			AssertBytesEq(t, pkt.data.AsSlice(), p0.AsSlice(), "mp4 p0")
+		}
+		.None => t.Assert(false, "missing mp4 pkt 0")
+	}
+	let r1 = match dmx.NextPacket() {
+		.Ok(opt) => opt
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	match r1 {
+		.Some(pkt) => {
+			t.Equal(pkt.trackId, vid)
+			t.Equal(pkt.pts, 6000)
+			t.Equal(pkt.dts, 3000)
+			t.Assert(!pkt.keyframe, "mp4 non-kf1")
+			AssertBytesEq(t, pkt.data.AsSlice(), p1.AsSlice(), "mp4 p1")
+		}
+		.None => t.Assert(false, "missing mp4 pkt 1")
+	}
+	let r2 = match dmx.NextPacket() {
+		.Ok(opt) => opt
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	match r2 {
+		.Some(pkt) => {
+			t.Equal(pkt.trackId, aid)
+			AssertBytesEq(t, pkt.data.AsSlice(), p2.AsSlice(), "mp4 p2")
+		}
+		.None => t.Assert(false, "missing mp4 pkt 2")
+	}
+	dmx.Reset()
+	match dmx.NextPacket() {
+		.Ok(opt) => match opt {
+			.Some(pkt) => AssertBytesEq(t, pkt.data.AsSlice(), p0.AsSlice(), "mp4 reset")
+			.None => t.Assert(false, "mp4 reset eof")
+		}
+		.Err(e) => t.Assert(false, e.ToString())
+	}
+}
+
+@Test
+fun TestWebmRoundTrip(t: ^testing.Test) {
+	var mux = match Muxer.New(.WebM) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	let vid = match mux.AddTrack(MediaTrack{
+		id: 1
+		kind: .Video
+		codecTag: "V_VP9"
+		width: 640
+		height: 360
+	}) {
+		.Ok(id) => id
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	let aid = match mux.AddTrack(MediaTrack{
+		id: 2
+		kind: .Audio
+		codecTag: "A_OPUS"
+		channels: 2
+	}) {
+		.Ok(id) => id
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	let p0 = MakeBytes(50, 7)
+	let p1 = MakeBytes(32, 9)
+	match mux.WritePacket(MediaPacket{
+		trackId: vid
+		pts: 0
+		dts: 0
+		keyframe: true
+		data: p0
+	}) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	match mux.WritePacket(MediaPacket{
+		trackId: aid
+		pts: 40
+		dts: 40
+		keyframe: false
+		data: p1
+	}) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	let bytes = match mux.Finish() {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	AssertFormat(t, DetectContainerFormat(bytes.AsSlice()), .WebM, "webm detect")
+	var dmx = match Demuxer.Open(bytes.AsSlice()) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	t.Equal(dmx.Tracks().Len(), 2)
+	t.Equal(dmx.Tracks()[0].codecTag, "V_VP9")
+	t.Equal(dmx.Tracks()[0].width, 640)
+	t.Equal(dmx.PacketCount(), 2)
+	match dmx.NextPacket() {
+		.Ok(opt) => match opt {
+			.Some(pkt) => {
+				t.Equal(pkt.trackId, vid)
+				t.Equal(pkt.pts, 0)
+				t.Assert(pkt.keyframe, "webm kf")
+				AssertBytesEq(t, pkt.data.AsSlice(), p0.AsSlice(), "webm p0")
+			}
+			.None => t.Assert(false, "webm p0 missing")
+		}
+		.Err(e) => t.Assert(false, e.ToString())
+	}
+	match dmx.NextPacket() {
+		.Ok(opt) => match opt {
+			.Some(pkt) => {
+				t.Equal(pkt.trackId, aid)
+				t.Equal(pkt.pts, 40)
+				t.Assert(!pkt.keyframe, "webm non-kf")
+				AssertBytesEq(t, pkt.data.AsSlice(), p1.AsSlice(), "webm p1")
+			}
+			.None => t.Assert(false, "webm p1 missing")
+		}
+		.Err(e) => t.Assert(false, e.ToString())
+	}
+}
+
+@Test
+fun TestFlvRoundTrip(t: ^testing.Test) {
+	var mux = match Muxer.New(.Flv) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	let vid = match mux.AddTrack(MediaTrack{ id: 1; kind: .Video; codecTag: "avc1" }) {
+		.Ok(id) => id
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	let aid = match mux.AddTrack(MediaTrack{ id: 2; kind: .Audio; codecTag: "mp4a" }) {
+		.Ok(id) => id
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	// Video tag: keyframe (0x17) + AVC NALU (0x01) + CTS = 33 (0x000021) + payload.
+	let vp: List[U8] = [0x17u8, 0x01u8, 0x00u8, 0x00u8, 0x21u8, 0xAAu8, 0xBBu8, 0xCCu8]
+	let ap: List[U8] = [0xAFu8, 0x01u8, 0x11u8, 0x22u8]
+	match mux.WritePacket(MediaPacket{
+		trackId: vid
+		pts: 133
+		dts: 100
+		keyframe: true
+		data: vp
+	}) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	match mux.WritePacket(MediaPacket{
+		trackId: aid
+		pts: 120
+		dts: 120
+		keyframe: true
+		data: ap
+	}) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	let bytes = match mux.Finish() {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	AssertFormat(t, DetectContainerFormat(bytes.AsSlice()), .Flv, "flv detect")
+	var dmx = match Demuxer.Open(bytes.AsSlice()) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	t.Equal(dmx.Tracks().Len(), 2)
+	t.Equal(dmx.PacketCount(), 2)
+	match dmx.NextPacket() {
+		.Ok(opt) => match opt {
+			.Some(pkt) => {
+				t.Equal(pkt.dts, 100)
+				t.Equal(pkt.pts, 133)
+				t.Assert(pkt.keyframe, "flv kf")
+				AssertBytesEq(t, pkt.data.AsSlice(), vp.AsSlice(), "flv vp")
+			}
+			.None => t.Assert(false, "flv vp missing")
+		}
+		.Err(e) => t.Assert(false, e.ToString())
+	}
+	match dmx.NextPacket() {
+		.Ok(opt) => match opt {
+			.Some(pkt) => {
+				t.Equal(pkt.dts, 120)
+				AssertBytesEq(t, pkt.data.AsSlice(), ap.AsSlice(), "flv ap")
+			}
+			.None => t.Assert(false, "flv ap missing")
+		}
+		.Err(e) => t.Assert(false, e.ToString())
+	}
+}
+
+@Test
+fun TestMpegTsRoundTrip(t: ^testing.Test) {
+	var mux = match Muxer.New(.MpegTs) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	let vid = match mux.AddTrack(MediaTrack{
+		id: 1
+		kind: .Video
+		codecTag: "avc1"
+		timebaseDen: 90000
+	}) {
+		.Ok(id) => id
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	let aid = match mux.AddTrack(MediaTrack{
+		id: 2
+		kind: .Audio
+		codecTag: "mp4a"
+		timebaseDen: 90000
+	}) {
+		.Ok(id) => id
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	let p0 = MakeBytes(420, 5) // spans multiple 188B TS packets
+	let p1 = MakeBytes(100, 11)
+	match mux.WritePacket(MediaPacket{
+		trackId: vid
+		pts: 90000
+		dts: 87000
+		keyframe: true
+		data: p0
+	}) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	match mux.WritePacket(MediaPacket{
+		trackId: aid
+		pts: 93000
+		dts: 93000
+		keyframe: false
+		data: p1
+	}) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	let bytes = match mux.Finish() {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	t.Assert(bytes.Len() % 188 == 0, "ts packet aligned 188B")
+	AssertFormat(t, DetectContainerFormat(bytes.AsSlice()), .MpegTs, "ts detect")
+	var dmx = match Demuxer.Open(bytes.AsSlice()) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	t.Equal(dmx.Tracks().Len(), 2)
+	t.Equal(dmx.PacketCount(), 2)
+	match dmx.NextPacket() {
+		.Ok(opt) => match opt {
+			.Some(pkt) => {
+				t.Equal(pkt.trackId, vid)
+				t.Equal(pkt.pts, 90000)
+				t.Equal(pkt.dts, 87000)
+				t.Assert(pkt.keyframe, "ts kf")
+				AssertBytesEq(t, pkt.data.AsSlice(), p0.AsSlice(), "ts p0")
+			}
+			.None => t.Assert(false, "ts p0 missing")
+		}
+		.Err(e) => t.Assert(false, e.ToString())
+	}
+	match dmx.NextPacket() {
+		.Ok(opt) => match opt {
+			.Some(pkt) => {
+				t.Equal(pkt.trackId, aid)
+				t.Equal(pkt.pts, 93000)
+				AssertBytesEq(t, pkt.data.AsSlice(), p1.AsSlice(), "ts p1")
+			}
+			.None => t.Assert(false, "ts p1 missing")
+		}
+		.Err(e) => t.Assert(false, e.ToString())
+	}
+}
+
+@Test
+fun TestGifAndApngRoundTripAndBridge(t: ^testing.Test) {
+	let limits = MediaLimits.Default()
+	var f0 = match VideoFrame.NewRgba(8, 8, limits) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	var f1 = match VideoFrame.NewRgba(8, 8, limits) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	var i: I64 = 0
+	for i < 64 {
+		let o = i * 4
+		f0.data[o] = 255u8
+		f0.data[o + 1] = 0u8
+		f0.data[o + 2] = 0u8
+		f0.data[o + 3] = 255u8
+		f1.data[o] = 0u8
+		f1.data[o + 1] = 0u8
+		f1.data[o + 2] = 255u8
+		f1.data[o + 3] = 255u8
+		i += 1
+	}
+	let frames: List[VideoFrame] = [f0, f1]
+
+	// GIF round-trip.
+	let gifBytes = match EncodeFramesToGif(frames, 120, 0, limits) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	AssertFormat(t, DetectContainerFormat(gifBytes.AsSlice()), .Gif, "gif detect")
+	var gifDmx = match Demuxer.Open(gifBytes.AsSlice()) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	t.Equal(gifDmx.PacketCount(), 2)
+	match gifDmx.NextPacket() {
+		.Ok(opt) => match opt {
+			.Some(pkt) => {
+				t.Equal(pkt.duration, 120)
+				t.Equal(pkt.data[0], 255u8)
+				t.Equal(pkt.data[1], 0u8)
+				t.Equal(pkt.data[2], 0u8)
+			}
+			.None => t.Assert(false, "gif f0 missing")
+		}
+		.Err(e) => t.Assert(false, e.ToString())
+	}
+
+	// APNG round-trip.
+	let apngBytes = match EncodeFramesToApng(frames, 80, 2, limits) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	AssertFormat(t, DetectContainerFormat(apngBytes.AsSlice()), .Apng, "apng detect")
+	var apngDmx = match Demuxer.Open(apngBytes.AsSlice()) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	t.Equal(apngDmx.Tracks()[0].durationTicks, 2)
+	t.Equal(apngDmx.PacketCount(), 2)
+	match apngDmx.NextPacket() {
+		.Ok(opt) => match opt {
+			.Some(pkt) => t.Equal(pkt.duration, 80)
+			.None => t.Assert(false, "apng f0 missing")
+		}
+		.Err(e) => t.Assert(false, e.ToString())
+	}
+
+	// Bridge: image PNG encode/decode + audio WAV packet + mp3 error path.
+	let pngBytes = match EncodeFramePng(f0) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	let back = match DecodeImageToFrame(pngBytes.AsSlice(), 42, limits) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	t.Equal(back.pts, 42)
+	t.Equal(back.data[0], 255u8)
+	_ = image.DetectFormat(pngBytes)
+
+	let sil = match audio.Silence(44100, 2, 128) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	let wavPkt = match AudioBufferToWavPacket(sil, 2, 0) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	t.Assert(wavPkt.data.Len() > 44, "wav payload created")
+
+	let badMp3: List[U8] = [0x00u8, 0x01u8, 0x02u8, 0x03u8]
+	match Mp3TrackFromBytes(3, badMp3.AsSlice()) {
+		.Ok(_) => t.Assert(false, "invalid mp3 should fail")
+		.Err(e) => t.Assert(
+			match e.kind {
+				.CodecBridgeError => true
+				_ => false
+			},
+			"mp3 bridge err"
+		)
+	}
+}
+
+@Test
+fun TestCropAndOverlayAndVideoFrameToImage(t: ^testing.Test) {
+	let limits = MediaLimits.Default()
+	var src = AllocZeroBytes(4 * 4 * 4)
+	var i: I64 = 0
+	for i < 16 {
+		src[i * 4] = (i * 10) as U8
+		src[i * 4 + 1] = 100u8
+		src[i * 4 + 2] = 200u8
+		src[i * 4 + 3] = 255u8
+		i += 1
+	}
+	var cropped = AllocZeroBytes(2 * 2 * 4)
+	match CropRgbaInto(src.AsSlice(), 4, 4, 16, 1, 1, 2, 2, var cropped, 8) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	t.Equal(cropped[0], 50u8)
+	t.Equal(cropped[12], 100u8)
+
+	var bg = AllocZeroBytes(4 * 4 * 4)
+	i = 0
+	for i < 16 {
+		bg[i * 4] = 0u8
+		bg[i * 4 + 1] = 0u8
+		bg[i * 4 + 2] = 200u8
+		bg[i * 4 + 3] = 255u8
+		i += 1
+	}
+	let fg: List[U8] = [200u8, 0u8, 0u8, 128u8]
+	match OverlayRgbaInto(var bg, 4, 4, 16, fg.AsSlice(), 1, 1, 4, 1, 1) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	let idx = (1 * 4 + 1) * 4
+	t.Assert(bg[idx] > 90u8 && bg[idx] < 110u8, "overlay blended red")
+	t.Assert(bg[idx + 2] > 90u8 && bg[idx + 2] < 110u8, "overlay blended blue")
+	t.Equal(bg[idx + 3], 255u8)
+
+	var vf = match VideoFrame.NewRgba(4, 4, limits) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	vf.data[0] = 77u8
+	let img = match vf.ToImage() {
+		.Ok(im) => im
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	t.Equal(img.pixels[0], 77u8)
+}

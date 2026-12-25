@@ -1,0 +1,419 @@
+//! WebM / Matroska (EBML) streaming demuxer and muxer.
+//!
+//! Supports VINT widths `1..=8`, `EBML` header, `Segment`, `Info`, `Tracks`, `Cluster`,
+//! `Timecode`, and `SimpleBlock` with strict overflow and depth defenses.
+
+// Matroska / EBML element IDs (raw byte values with marker bit).
+const EBML_ID_EBML: U64 = 0x1A45DFA3u64
+const EBML_ID_DOCTYPE: U64 = 0x4282u64
+const EBML_ID_SEGMENT: U64 = 0x18538067u64
+const EBML_ID_INFO: U64 = 0x1549A966u64
+const EBML_ID_TIMECODE_SCALE: U64 = 0x2AD7B1u64
+const EBML_ID_DURATION: U64 = 0x4489u64
+const EBML_ID_TRACKS: U64 = 0x1654AE6Bu64
+const EBML_ID_TRACK_ENTRY: U64 = 0xAEu64
+const EBML_ID_TRACK_NUMBER: U64 = 0xD7u64
+const EBML_ID_TRACK_TYPE: U64 = 0x83u64
+const EBML_ID_CODEC_ID: U64 = 0x86u64
+const EBML_ID_CODEC_PRIVATE: U64 = 0x63A2u64
+const EBML_ID_VIDEO: U64 = 0xE0u64
+const EBML_ID_PIXEL_WIDTH: U64 = 0xB0u64
+const EBML_ID_PIXEL_HEIGHT: U64 = 0xBAu64
+const EBML_ID_AUDIO: U64 = 0xE1u64
+const EBML_ID_CHANNELS: U64 = 0x9Fu64
+const EBML_ID_SAMPLING_FREQ: U64 = 0xB5u64
+const EBML_ID_CLUSTER: U64 = 0x1F43B675u64
+const EBML_ID_TIMECODE: U64 = 0xE7u64
+const EBML_ID_SIMPLE_BLOCK: U64 = 0xA3u64
+
+struct EbmlFrame {
+	id: U64
+	endOff: I64
+	unknownSize: Bool
+}
+
+struct WebmParseResult {
+	tracks: List[MediaTrack]
+	packets: List[MediaPacket]
+}
+
+/// Reads an EBML VINT (`keepMarker = true` for Element IDs, `false` for sizes).
+/// Returns `(value, byteWidth)`.
+fun ReadEbmlVint(data: Slice[U8], off: I64, end: I64, keepMarker: Bool) -> struct(U64, I64) ! MediaError {
+	if off >= end {
+		return .Err(ErrAt(.Truncated, "EBML VINT truncated", off))
+	}
+	let first = data[off] as I64
+	if first == 0 {
+		return .Err(ErrAt(.CorruptStream, "EBML VINT leading zero byte invalid", off))
+	}
+	var width: I64 = 1
+	var mask: I64 = 0x80
+	for width <= 8 && (first & mask) == 0 {
+		mask = mask >> 1
+		width += 1
+	}
+	if width > 8 || off + width > end {
+		return .Err(ErrAt(.CorruptStream, "EBML VINT width invalid or truncated", off))
+	}
+	var val: U64 = if keepMarker {
+		first as U64
+	} else {
+		(first & mask - 1) as U64
+	}
+	var i: I64 = 1
+	for i < width {
+		val = (val << 8u64) | (data[off + i] as U64)
+		i += 1
+	}
+	.Ok(.(val, width))
+}
+
+fun ReadEbmlUint(data: Slice[U8], start: I64, end: I64) -> U64 {
+	var val: U64 = 0u64
+	var i = start
+	for i < end && i - start < 8 {
+		val = (val << 8u64) | (data[i] as U64)
+		i += 1
+	}
+	val
+}
+
+fun PushEbmlId(var out: List[U8], id: U64) {
+	if id <= 0xFFu64 {
+		out.Push(id as U8)
+	} else if id <= 0xFFFFu64 {
+		out.Push((id >> 8u64) as U8)
+		out.Push((id & 0xFFu64) as U8)
+	} else if id <= 0xFFFFFFu64 {
+		out.Push((id >> 16u64) as U8)
+		out.Push(((id >> 8u64) & 0xFFu64) as U8)
+		out.Push((id & 0xFFu64) as U8)
+	} else {
+		out.Push(((id >> 24u64) & 0xFFu64) as U8)
+		out.Push(((id >> 16u64) & 0xFFu64) as U8)
+		out.Push(((id >> 8u64) & 0xFFu64) as U8)
+		out.Push((id & 0xFFu64) as U8)
+	}
+}
+
+fun PushEbmlSize(var out: List[U8], sz: I64) {
+	if sz < 127 {
+		out.Push((0x80 | sz) as U8)
+	} else if sz < 16383 {
+		out.Push((0x40 | (sz >> 8)) as U8)
+		out.Push((sz & 0xFF) as U8)
+	} else if sz < 2097151 {
+		out.Push((0x20 | (sz >> 16)) as U8)
+		out.Push(((sz >> 8) & 0xFF) as U8)
+		out.Push((sz & 0xFF) as U8)
+	} else {
+		out.Push((0x10 | ((sz >> 24) & 0x0F)) as U8)
+		out.Push(((sz >> 16) & 0xFF) as U8)
+		out.Push(((sz >> 8) & 0xFF) as U8)
+		out.Push((sz & 0xFF) as U8)
+	}
+}
+
+fun PushEbmlUint(var out: List[U8], id: U64, v: I64) {
+	PushEbmlId(var out, id)
+	if v <= 0xFF {
+		PushEbmlSize(var out, 1)
+		out.Push(v as U8)
+	} else if v <= 0xFFFF {
+		PushEbmlSize(var out, 2)
+		PushU16BE(var out, v)
+	} else {
+		PushEbmlSize(var out, 4)
+		PushU32BE(var out, v)
+	}
+}
+
+fun PushEbmlElement(var out: List[U8], id: U64, payload: Slice[U8]) {
+	PushEbmlId(var out, id)
+	PushEbmlSize(var out, payload.Len())
+	out.AppendSlice(payload)
+}
+
+fun IsEbmlUnknownSize(val: U64, width: I64) -> Bool {
+	let maxVal = (1u64 << ((width * 7) as U64)) - 1u64
+	val == maxVal
+}
+
+fun IsEbmlMaster(id: U64) -> Bool {
+	id == EBML_ID_EBML || id == EBML_ID_SEGMENT || id == EBML_ID_INFO || id == EBML_ID_TRACKS ||
+		id == EBML_ID_TRACK_ENTRY || id == EBML_ID_VIDEO || id == EBML_ID_AUDIO ||
+		id == EBML_ID_CLUSTER
+}
+
+fun ParseWebm(data: Slice[U8], limits: MediaLimits) -> WebmParseResult ! MediaError {
+	let n = data.Len()
+	if n < 4 {
+		return .Err(ErrNew(.Truncated, "WebM EBML input shorter than 4 bytes"))
+	}
+	if data[0] != 0x1Au8 || data[1] != 0x45u8 || data[2] != 0xDFu8 || data[3] != 0xA3u8 {
+		return .Err(ErrNew(.InvalidFormat, "invalid EBML header magic"))
+	}
+	let stack: List[EbmlFrame] = []
+	let tracks: List[MediaTrack] = []
+	let packets: List[MediaPacket] = []
+	var curTrack = MediaTrack{
+		id: 0
+		kind: .Data
+		codecTag: "data"
+		timebaseNum: 1
+		timebaseDen: 1000
+	}
+	var inTrack = false
+	var timecodeScale: I64 = 1000000 // ns per tick (default 1ms)
+	var clusterTimecode: I64 = 0
+	var off: I64 = 0
+
+	for true {
+		var curEnd = n
+		if stack.Len() > 0 {
+			curEnd = stack[stack.Len() - 1].endOff
+		}
+		if off >= curEnd {
+			match stack.Pop() {
+				.None => break
+				.Some(frame) => {
+					if frame.id == EBML_ID_TRACK_ENTRY && inTrack {
+						if tracks.Len() >= limits.maxTracks {
+							return .Err(ErrAt(.LimitExceeded, "WebM track count exceeds maxTracks", off))
+						}
+						tracks.Push(curTrack)
+						inTrack = false
+					}
+					off = frame.endOff
+					continue
+				}
+			}
+		}
+		let idRes = match ReadEbmlVint(data, off, curEnd, true) {
+			.Ok(r) => r
+			.Err(e) => return .Err(e)
+		}
+		let id = idRes.0
+		let idW = idRes.1
+		let szRes = match ReadEbmlVint(data, off + idW, curEnd, false) {
+			.Ok(r) => r
+			.Err(e) => return .Err(e)
+		}
+		let szVal = szRes.0
+		let szW = szRes.1
+		let pStart = off + idW + szW
+		let unknownSz = IsEbmlUnknownSize(szVal, szW)
+		var pEnd = curEnd
+		if !unknownSz {
+			if szVal > limits.maxInputBytes as U64 {
+				return .Err(ErrAt(.LimitExceeded, "EBML element size exceeds maxInputBytes", off))
+			}
+			let szI = szVal as I64
+			if szI > curEnd - pStart {
+				return .Err(ErrAt(.Truncated, "EBML element extends past parent boundary", off))
+			}
+			pEnd = pStart + szI
+		}
+
+		if IsEbmlMaster(id) {
+			if stack.Len() + 1 > limits.maxBoxDepth {
+				return .Err(ErrAt(.LimitExceeded, "EBML nesting depth exceeds maxBoxDepth", off))
+			}
+			if id == EBML_ID_TRACK_ENTRY {
+				curTrack = MediaTrack{
+					id: 0
+					kind: .Data
+					codecTag: "data"
+					timebaseNum: 1
+					timebaseDen: 1000
+				}
+				inTrack = true
+			} else if id == EBML_ID_CLUSTER {
+				clusterTimecode = 0
+			}
+			stack.Push(EbmlFrame{ id: id; endOff: pEnd; unknownSize: unknownSz })
+			off = pStart
+			continue
+		}
+
+		if id == EBML_ID_TIMECODE_SCALE {
+			let v = ReadEbmlUint(data, pStart, pEnd)
+			if v > 0u64 && v <= 1000000000u64 {
+				timecodeScale = v as I64
+			}
+		} else if id == EBML_ID_TIMECODE {
+			clusterTimecode = ReadEbmlUint(data, pStart, pEnd) as I64
+		} else if id == EBML_ID_TRACK_NUMBER && inTrack {
+			curTrack.id = ReadEbmlUint(data, pStart, pEnd) as I32
+		} else if id == EBML_ID_TRACK_TYPE && inTrack {
+			let t = ReadEbmlUint(data, pStart, pEnd) as I64
+			if t == 1 {
+				curTrack.kind = .Video
+			} else if t == 2 {
+				curTrack.kind = .Audio
+			} else if t == 17 {
+				curTrack.kind = .Subtitle
+			} else {
+				curTrack.kind = .Data
+			}
+		} else if id == EBML_ID_CODEC_ID && inTrack {
+			if pEnd - pStart > limits.maxMetadataBytes {
+				return .Err(ErrAt(.LimitExceeded, "EBML CodecID exceeds maxMetadataBytes", pStart))
+			}
+			curTrack.codecTag = String.FromBytes(data[pStart..pEnd])
+		} else if id == EBML_ID_CODEC_PRIVATE && inTrack {
+			if pEnd - pStart > limits.maxMetadataBytes {
+				return .Err(ErrAt(.LimitExceeded, "EBML CodecPrivate exceeds maxMetadataBytes", pStart))
+			}
+			curTrack.extraData = CloneBytes(data[pStart..pEnd])
+		} else if id == EBML_ID_PIXEL_WIDTH && inTrack {
+			curTrack.width = ReadEbmlUint(data, pStart, pEnd) as I64
+		} else if id == EBML_ID_PIXEL_HEIGHT && inTrack {
+			curTrack.height = ReadEbmlUint(data, pStart, pEnd) as I64
+		} else if id == EBML_ID_CHANNELS && inTrack {
+			curTrack.channels = ReadEbmlUint(data, pStart, pEnd) as I64
+		} else if id == EBML_ID_SIMPLE_BLOCK {
+			if pEnd - pStart < 4 {
+				return .Err(ErrAt(.Truncated, "WebM SimpleBlock truncated", pStart))
+			}
+			let tRes = match ReadEbmlVint(data, pStart, pEnd, false) {
+				.Ok(r) => r
+				.Err(e) => return .Err(e)
+			}
+			let trackNo = tRes.0 as I32
+			let tw = tRes.1
+			if pEnd - (pStart + tw) < 3 {
+				return .Err(ErrAt(.Truncated, "WebM SimpleBlock header truncated", pStart))
+			}
+			let relRaw = ReadU16BE(data, pStart + tw)
+			let relTs = if relRaw >= 32768 {
+				relRaw - 65536
+			} else {
+				relRaw
+			}
+			let flags = data[pStart + tw + 2] as I64
+			let kf = (flags & 0x80) != 0
+			let payStart = pStart + tw + 3
+			let payLen = pEnd - payStart
+			if payLen > limits.maxPacketBytes {
+				return .Err(ErrAt(.LimitExceeded, "WebM SimpleBlock exceeds maxPacketBytes", payStart))
+			}
+			if packets.Len() >= limits.maxPackets {
+				return .Err(ErrAt(.LimitExceeded, "WebM packet count exceeds maxPackets", pStart))
+			}
+			_ = timecodeScale
+			let ts = clusterTimecode + relTs
+			packets.Push(MediaPacket{
+				trackId: trackNo
+				pts: ts
+				dts: ts
+				duration: 0
+				keyframe: kf
+				data: CloneBytes(data[payStart..pEnd])
+			})
+		}
+		off = pEnd
+	}
+	if tracks.Len() == 0 {
+		return .Err(ErrNew(.InvalidFormat, "WebM contains no tracks"))
+	}
+	.Ok(WebmParseResult{ tracks: tracks; packets: packets })
+}
+
+fun MuxWebm(tracks: List[MediaTrack], packets: List[MediaPacket], limits: MediaLimits) -> List[U8] ! MediaError {
+	if tracks.Len() == 0 {
+		return .Err(ErrNew(.InvalidArgument, "WebM mux requires at least one track"))
+	}
+	var out: List[U8] = List[U8].WithCapacity(256)
+
+	// EBML header.
+	var hdr: List[U8] = []
+	PushEbmlUint(var hdr, 0x4286u64, 1) // EBMLVersion
+	PushEbmlUint(var hdr, 0x42F7u64, 1) // EBMLReadVersion
+	PushEbmlUint(var hdr, 0x42F2u64, 4) // EBMLMaxIDLength
+	PushEbmlUint(var hdr, 0x42F3u64, 8) // EBMLMaxSizeLength
+	let docType = "webm"
+	PushEbmlElement(var hdr, EBML_ID_DOCTYPE, docType.Bytes())
+	PushEbmlUint(var hdr, 0x4287u64, 4) // DocTypeVersion
+	PushEbmlUint(var hdr, 0x4285u64, 2) // DocTypeReadVersion
+	PushEbmlElement(var out, EBML_ID_EBML, hdr.AsSlice())
+
+	// Segment payload.
+	var seg: List[U8] = List[U8].WithCapacity(256)
+
+	// Info.
+	var info: List[U8] = []
+	PushEbmlUint(var info, EBML_ID_TIMECODE_SCALE, 1000000)
+	PushEbmlElement(var seg, EBML_ID_INFO, info.AsSlice())
+
+	// Tracks.
+	var tracksBuf: List[U8] = []
+	var i: I64 = 0
+	for i < tracks.Len() {
+		let tr = tracks[i]
+		var te: List[U8] = []
+		PushEbmlUint(var te, EBML_ID_TRACK_NUMBER, tr.id as I64)
+		PushEbmlUint(var te, 0x73C5u64, tr.id as I64) // TrackUID
+		let tt: I64 = match tr.kind {
+			.Video => 1
+			.Audio => 2
+			.Subtitle => 17
+			.Data => 32
+		}
+		PushEbmlUint(var te, EBML_ID_TRACK_TYPE, tt)
+		let cid = if tr.codecTag.Len() > 0 {
+			tr.codecTag
+		} else {
+			match tr.kind {
+				.Video => "V_VP9"
+				.Audio => "A_OPUS"
+				_ => "D_WEB"
+			}
+		}
+		PushEbmlElement(var te, EBML_ID_CODEC_ID, cid.Bytes())
+		if tr.extraData.Len() > 0 {
+			PushEbmlElement(var te, EBML_ID_CODEC_PRIVATE, tr.extraData.AsSlice())
+		}
+		match tr.kind {
+			.Video => {
+				var vb: List[U8] = []
+				PushEbmlUint(var vb, EBML_ID_PIXEL_WIDTH, if tr.width > 0 { tr.width } else { 1 })
+				PushEbmlUint(var vb, EBML_ID_PIXEL_HEIGHT, if tr.height > 0 { tr.height } else { 1 })
+				PushEbmlElement(var te, EBML_ID_VIDEO, vb.AsSlice())
+			}
+			.Audio => {
+				var ab: List[U8] = []
+				PushEbmlUint(var ab, EBML_ID_CHANNELS, if tr.channels > 0 { tr.channels } else { 2 })
+				PushEbmlElement(var te, EBML_ID_AUDIO, ab.AsSlice())
+			}
+			_ => {}
+		}
+		PushEbmlElement(var tracksBuf, EBML_ID_TRACK_ENTRY, te.AsSlice())
+		i += 1
+	}
+	PushEbmlElement(var seg, EBML_ID_TRACKS, tracksBuf.AsSlice())
+
+	// Cluster per packet (supports arbitrary 64-bit PTS without 16-bit signed relative overflow).
+	i = 0
+	for i < packets.Len() {
+		let pkt = packets[i]
+		var cl: List[U8] = []
+		let ts = if pkt.pts >= 0 { pkt.pts } else { 0 }
+		PushEbmlUint(var cl, EBML_ID_TIMECODE, ts)
+		var blk: List[U8] = List[U8].WithCapacity(4 + pkt.data.Len())
+		PushEbmlSize(var blk, pkt.trackId as I64)
+		PushU16BE(var blk, 0) // relative timecode = 0
+		blk.Push(if pkt.keyframe { 0x80u8 } else { 0x00u8 })
+		blk.AppendSlice(pkt.data.AsSlice())
+		PushEbmlElement(var cl, EBML_ID_SIMPLE_BLOCK, blk.AsSlice())
+		PushEbmlElement(var seg, EBML_ID_CLUSTER, cl.AsSlice())
+		i += 1
+	}
+
+	PushEbmlElement(var out, EBML_ID_SEGMENT, seg.AsSlice())
+	if out.Len() > limits.maxInputBytes {
+		return .Err(ErrNew(.LimitExceeded, "WebM output exceeds maxInputBytes"))
+	}
+	.Ok(out)
+}

@@ -1,0 +1,232 @@
+//! Container magic-byte sniffing and shared big/little-endian binary helpers.
+
+/// Reads a big-endian `U16` at `off` from `data` (caller ensures `off + 2 <= data.Len()`).
+fun ReadU16BE(data: Slice[U8], off: I64) -> I64 {
+	((data[off] as I64) << 8) | (data[off + 1] as I64)
+}
+
+/// Reads a little-endian `U16` at `off` from `data` (caller ensures `off + 2 <= data.Len()`).
+fun ReadU16LE(data: Slice[U8], off: I64) -> I64 {
+	(data[off] as I64) | ((data[off + 1] as I64) << 8)
+}
+
+/// Reads a big-endian `U24` at `off` from `data`.
+fun ReadU24BE(data: Slice[U8], off: I64) -> I64 {
+	((data[off] as I64) << 16) | ((data[off + 1] as I64) << 8) | (data[off + 2] as I64)
+}
+
+/// Reads a big-endian `U32` at `off` from `data` as non-negative `I64`.
+fun ReadU32BE(data: Slice[U8], off: I64) -> I64 {
+	((data[off] as I64) << 24) | ((data[off + 1] as I64) << 16) | ((data[off + 2] as I64) << 8) | (data[off + 3] as I64)
+}
+
+/// Reads a little-endian `U32` at `off` from `data` as non-negative `I64`.
+fun ReadU32LE(data: Slice[U8], off: I64) -> I64 {
+	(data[off] as I64) | ((data[off + 1] as I64) << 8) | ((data[off + 2] as I64) << 16) | ((data[off + 3] as I64) << 24)
+}
+
+/// Reads a big-endian `I32` (signed) at `off` from `data`.
+fun ReadI32BE(data: Slice[U8], off: I64) -> I64 {
+	let v = ReadU32BE(data, off)
+	if v >= 2147483648 { v - 4294967296 } else { v }
+}
+
+/// Reads a big-endian `U64` at `off` from `data` as `U64`.
+fun ReadU64BE(data: Slice[U8], off: I64) -> U64 {
+	((data[off] as U64) << 56u64) | ((data[off + 1] as U64) << 48u64) |
+		((data[off + 2] as U64) << 40u64) | ((data[off + 3] as U64) << 32u64) |
+		((data[off + 4] as U64) << 24u64) | ((data[off + 5] as U64) << 16u64) |
+		((data[off + 6] as U64) << 8u64) | (data[off + 7] as U64)
+}
+
+/// Appends a big-endian `U16` to `out`.
+fun PushU16BE(var out: List[U8], v: I64) {
+	out.Push(((v >> 8) & 0xFF) as U8)
+	out.Push((v & 0xFF) as U8)
+}
+
+/// Appends a little-endian `U16` to `out`.
+fun PushU16LE(var out: List[U8], v: I64) {
+	out.Push((v & 0xFF) as U8)
+	out.Push(((v >> 8) & 0xFF) as U8)
+}
+
+/// Appends a big-endian `U24` to `out`.
+fun PushU24BE(var out: List[U8], v: I64) {
+	out.Push(((v >> 16) & 0xFF) as U8)
+	out.Push(((v >> 8) & 0xFF) as U8)
+	out.Push((v & 0xFF) as U8)
+}
+
+/// Appends a big-endian `U32` to `out`.
+fun PushU32BE(var out: List[U8], v: I64) {
+	out.Push(((v >> 24) & 0xFF) as U8)
+	out.Push(((v >> 16) & 0xFF) as U8)
+	out.Push(((v >> 8) & 0xFF) as U8)
+	out.Push((v & 0xFF) as U8)
+}
+
+/// Writes a big-endian `U32` into `out` at byte offset `off`.
+fun PutU32BE(var out: List[U8], off: I64, v: I64) {
+	out[off] = ((v >> 24) & 0xFF) as U8
+	out[off + 1] = ((v >> 16) & 0xFF) as U8
+	out[off + 2] = ((v >> 8) & 0xFF) as U8
+	out[off + 3] = (v & 0xFF) as U8
+}
+
+/// Appends a big-endian `U64` to `out`.
+fun PushU64BE(var out: List[U8], v: I64) {
+	let u = v as U64
+	out.Push(((u >> 56u64) & 0xFFu64) as U8)
+	out.Push(((u >> 48u64) & 0xFFu64) as U8)
+	out.Push(((u >> 40u64) & 0xFFu64) as U8)
+	out.Push(((u >> 32u64) & 0xFFu64) as U8)
+	out.Push(((u >> 24u64) & 0xFFu64) as U8)
+	out.Push(((u >> 16u64) & 0xFFu64) as U8)
+	out.Push(((u >> 8u64) & 0xFFu64) as U8)
+	out.Push((u & 0xFFu64) as U8)
+}
+
+/// Writes a big-endian `U64` into `out` at byte offset `off`.
+fun PutU64BE(var out: List[U8], off: I64, v: I64) {
+	let u = v as U64
+	out[off] = ((u >> 56u64) & 0xFFu64) as U8
+	out[off + 1] = ((u >> 48u64) & 0xFFu64) as U8
+	out[off + 2] = ((u >> 40u64) & 0xFFu64) as U8
+	out[off + 3] = ((u >> 32u64) & 0xFFu64) as U8
+	out[off + 4] = ((u >> 24u64) & 0xFFu64) as U8
+	out[off + 5] = ((u >> 16u64) & 0xFFu64) as U8
+	out[off + 6] = ((u >> 8u64) & 0xFFu64) as U8
+	out[off + 7] = (u & 0xFFu64) as U8
+}
+
+/// Appends a 4-byte ASCII FourCC tag (or pads/truncates to 4 bytes).
+fun PushFourCC(var out: List[U8], tag: String) {
+	let b = tag.Bytes()
+	var i: I64 = 0
+	for i < 4 {
+		if i < b.Len() {
+			out.Push(b[i])
+		} else {
+			out.Push(0x20u8)
+		}
+		i += 1
+	}
+}
+
+/// Returns `true` if the 4 bytes at `data[off..off+4]` equal ASCII `a, b, c, d`.
+fun MatchFourCC(data: Slice[U8], off: I64, a: U8, b: U8, c: U8, d: U8) -> Bool {
+	off >= 0 && off + 4 <= data.Len() && data[off] == a && data[off + 1] == b &&
+		data[off + 2] == c && data[off + 3] == d
+}
+
+/// Formats 4 bytes at `data[off..off+4]` into an ASCII string.
+fun ReadFourCC(data: Slice[U8], off: I64) -> String {
+	if off < 0 || off + 4 > data.Len() {
+		return ""
+	}
+	let buf: List[U8] = List[U8].WithCapacity(4)
+	buf.Push(data[off])
+	buf.Push(data[off + 1])
+	buf.Push(data[off + 2])
+	buf.Push(data[off + 3])
+	String.FromBytes(buf.AsSlice())
+}
+
+/// Detects whether a PNG stream contains an `acTL` chunk before `IDAT` (APNG signature).
+fun HasApngActl(data: Slice[U8]) -> Bool {
+	let n = data.Len()
+	if n < 33 {
+		return false
+	}
+	var off: I64 = 8
+	for off + 12 <= n {
+		let chunkLen = ReadU32BE(data, off)
+		let t0 = data[off + 4]
+		let t1 = data[off + 5]
+		let t2 = data[off + 6]
+		let t3 = data[off + 7]
+		if t0 == 0x61u8 && t1 == 0x63u8 && t2 == 0x54u8 && t3 == 0x4Cu8 {
+			return true
+		}
+		if t0 == 0x49u8 && t1 == 0x44u8 && t2 == 0x41u8 && t3 == 0x54u8 {
+			return false
+		}
+		if t0 == 0x49u8 && t1 == 0x45u8 && t2 == 0x4Eu8 && t3 == 0x44u8 {
+			return false
+		}
+		if chunkLen < 0 || chunkLen > n - off - 12 {
+			return false
+		}
+		off = off + 12 + chunkLen
+	}
+	false
+}
+
+/// Checks if a buffer starts with MPEG-TS sync byte `0x47` repeating at 188-byte intervals (3 consecutive).
+fun HasMpegTsSync(data: Slice[U8]) -> Bool {
+	let n = data.Len()
+	if n < 188 * 3 {
+		return n >= 188 && data[0] == 0x47u8 && (n < 376 || data[188] == 0x47u8)
+	}
+	let scanMax = if n - 188 * 2 < 512 { n - 188 * 2 } else { 512 }
+	var i: I64 = 0
+	for i < scanMax {
+		if data[i] == 0x47u8 && data[i + 188] == 0x47u8 && data[i + 376] == 0x47u8 {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+/// Detects the container format of `data` from magic bytes.
+pub fun DetectContainerFormat(data: Slice[U8]) -> ?MediaContainerFormat {
+	let n = data.Len()
+	if n < 4 {
+		return .None
+	}
+
+	// MP4 / ISOBMFF: box type `ftyp`, `moov`, `moof`, `mdat`, `styp` at offset 4.
+	if n >= 8 {
+		if MatchFourCC(data, 4, 0x66u8, 0x74u8, 0x79u8, 0x70u8) ||
+				MatchFourCC(data, 4, 0x73u8, 0x74u8, 0x79u8, 0x70u8) ||
+				MatchFourCC(data, 4, 0x6Du8, 0x6Fu8, 0x6Fu8, 0x76u8) ||
+				MatchFourCC(data, 4, 0x6Du8, 0x6Fu8, 0x6Fu8, 0x66u8) {
+			return .Some(.Mp4)
+		}
+	}
+
+	// WebM / Matroska EBML header: 0x1A 0x45 0xDF 0xA3.
+	if data[0] == 0x1Au8 && data[1] == 0x45u8 && data[2] == 0xDFu8 && data[3] == 0xA3u8 {
+		return .Some(.WebM)
+	}
+
+	// FLV: "FLV" + version 0x01.
+	if n >= 9 && data[0] == 0x46u8 && data[1] == 0x4Cu8 && data[2] == 0x56u8 && data[3] == 0x01u8 {
+		return .Some(.Flv)
+	}
+
+	// GIF87a / GIF89a.
+	if n >= 6 && data[0] == 0x47u8 && data[1] == 0x49u8 && data[2] == 0x46u8 &&
+			data[3] == 0x38u8 && (data[4] == 0x37u8 || data[4] == 0x39u8) && data[5] == 0x61u8 {
+		return .Some(.Gif)
+	}
+
+	// APNG: PNG signature + `acTL` chunk before `IDAT`.
+	if n >= 8 && data[0] == 0x89u8 && data[1] == 0x50u8 && data[2] == 0x4Eu8 &&
+			data[3] == 0x47u8 && data[4] == 0x0Du8 && data[5] == 0x0Au8 && data[6] == 0x1Au8 &&
+			data[7] == 0x0Au8 {
+		if HasApngActl(data) {
+			return .Some(.Apng)
+		}
+		return .None
+	}
+
+	// MPEG-TS: 188-byte packet sync `0x47`.
+	if HasMpegTsSync(data) {
+		return .Some(.MpegTs)
+	}
+
+	.None
+}

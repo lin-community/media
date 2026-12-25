@@ -1,0 +1,64 @@
+//! Structured error types for `media`.
+
+/// Category of failure returned by `media` demuxers, muxers, filters, and codec bridges.
+pub enum MediaErrorKind {
+	InvalidFormat
+	Truncated
+	UnsupportedFeature
+	LimitExceeded
+	InvalidArgument
+	CorruptStream
+	CodecBridgeError
+	Eof
+}
+
+/// Structured error value with optional byte offset in the input stream.
+pub struct MediaError {
+	pub kind: MediaErrorKind
+	pub message: String
+	pub offset: I64 = -1
+}
+
+def MediaError {
+	/// Constructs a `MediaError` without a stream offset (`offset = -1`).
+	pub fun New(kind: MediaErrorKind, message: String) -> MediaError {
+		MediaError{ kind: kind; message: message; offset: -1 }
+	}
+
+	/// Constructs a `MediaError` annotated with byte `offset`.
+	pub fun At(kind: MediaErrorKind, message: String, offset: I64) -> MediaError {
+		MediaError{ kind: kind; message: message; offset: offset }
+	}
+}
+
+fun ErrorKindName(kind: MediaErrorKind) -> String {
+	match kind {
+		.InvalidFormat => "InvalidFormat"
+		.Truncated => "Truncated"
+		.UnsupportedFeature => "UnsupportedFeature"
+		.LimitExceeded => "LimitExceeded"
+		.InvalidArgument => "InvalidArgument"
+		.CorruptStream => "CorruptStream"
+		.CodecBridgeError => "CodecBridgeError"
+		.Eof => "Eof"
+	}
+}
+
+def MediaError: ToString {
+	pub fun ToString(self) -> String {
+		let k = ErrorKindName(self.kind)
+		if self.offset >= 0 {
+			"media [${k}@${self.offset.ToString()}]: ${self.message}"
+		} else {
+			"media [${k}]: ${self.message}"
+		}
+	}
+}
+
+fun ErrNew(kind: MediaErrorKind, message: String) -> MediaError {
+	MediaError.New(kind, message)
+}
+
+fun ErrAt(kind: MediaErrorKind, message: String, offset: I64) -> MediaError {
+	MediaError.At(kind, message, offset)
+}

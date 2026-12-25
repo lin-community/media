@@ -1,0 +1,514 @@
+//! x86_64 3-tier SIMD color conversion kernels (`AVX2 F32x8` / `SSE4.2 F32x4` / scalar).
+@file:NoGC
+@file:When(BuildTarget.ARCH == .X86_64)
+
+import core.cpu
+import core.simd
+
+fun SimdUseAvx2() -> Bool {
+	cpu.Has(.Avx2)
+}
+
+fun SimdUseVec16() -> Bool {
+	cpu.Has(.Sse42)
+}
+
+fun Yuv420pToRgbaKernel(
+	yPlane: Slice[U8],
+	uPlane: Slice[U8],
+	vPlane: Slice[U8],
+	width: I64,
+	height: I64,
+	strideY: I64,
+	strideU: I64,
+	strideV: I64,
+	var dst: List[U8],
+	dstStride: I64
+) {
+	if SimdUseAvx2() {
+		let v16 = simd.F32x8.Splat(16.0 as F32)
+		let v128 = simd.F32x8.Splat(128.0 as F32)
+		let vHalf = simd.F32x8.Splat(0.5 as F32)
+		let vZero = simd.F32x8.Zero()
+		let v255 = simd.F32x8.Splat(255.0 as F32)
+		let cY = simd.F32x8.Splat(1.164 as F32)
+		let cRv = simd.F32x8.Splat(1.596 as F32)
+		let cGu = simd.F32x8.Splat(-0.392 as F32)
+		let cGv = simd.F32x8.Splat(-0.813 as F32)
+		let cBu = simd.F32x8.Splat(2.017 as F32)
+		var y: I64 = 0
+		for y < height {
+			let yRow = y * strideY
+			let uvRow = y >> 1
+			let uRow = uvRow * strideU
+			let vRow = uvRow * strideV
+			let dRow = y * dstStride
+			var x: I64 = 0
+			for x + 8 <= width {
+				let yVec = simd.F32x8.FromHalves(
+					simd.F32x4.New(
+						yPlane[yRow + x] as F32,
+						yPlane[yRow + x + 1] as F32,
+						yPlane[yRow + x + 2] as F32,
+						yPlane[yRow + x + 3] as F32
+					),
+					simd.F32x4.New(
+						yPlane[yRow + x + 4] as F32,
+						yPlane[yRow + x + 5] as F32,
+						yPlane[yRow + x + 6] as F32,
+						yPlane[yRow + x + 7] as F32
+					)
+				)
+				let hx = x >> 1
+				let u0 = uPlane[uRow + hx] as F32
+				let u1 = uPlane[uRow + hx + 1] as F32
+				let u2 = uPlane[uRow + hx + 2] as F32
+				let u3 = uPlane[uRow + hx + 3] as F32
+				let vv0 = vPlane[vRow + hx] as F32
+				let vv1 = vPlane[vRow + hx + 1] as F32
+				let vv2 = vPlane[vRow + hx + 2] as F32
+				let vv3 = vPlane[vRow + hx + 3] as F32
+				let uVec = simd.F32x8.FromHalves(simd.F32x4.New(u0, u0, u1, u1), simd.F32x4.New(u2, u2, u3, u3))
+				let vVec = simd.F32x8.FromHalves(simd.F32x4.New(vv0, vv0, vv1, vv1), simd.F32x4.New(vv2, vv2, vv3, vv3))
+				let c = yVec.Sub(v16).Fma(cY, vHalf)
+				let d = uVec.Sub(v128)
+				let e = vVec.Sub(v128)
+				let r = e.Fma(cRv, c).Max(vZero).Min(v255)
+				let g = e.Fma(cGv, d.Fma(cGu, c)).Max(vZero).Min(v255)
+				let b = d.Fma(cBu, c).Max(vZero).Min(v255)
+				let o = dRow + x * 4
+				dst[o] = r.lo.x0 as U8
+				dst[o + 1] = g.lo.x0 as U8
+				dst[o + 2] = b.lo.x0 as U8
+				dst[o + 3] = 255u8
+				dst[o + 4] = r.lo.x1 as U8
+				dst[o + 5] = g.lo.x1 as U8
+				dst[o + 6] = b.lo.x1 as U8
+				dst[o + 7] = 255u8
+				dst[o + 8] = r.lo.x2 as U8
+				dst[o + 9] = g.lo.x2 as U8
+				dst[o + 10] = b.lo.x2 as U8
+				dst[o + 11] = 255u8
+				dst[o + 12] = r.lo.x3 as U8
+				dst[o + 13] = g.lo.x3 as U8
+				dst[o + 14] = b.lo.x3 as U8
+				dst[o + 15] = 255u8
+				dst[o + 16] = r.hi.x0 as U8
+				dst[o + 17] = g.hi.x0 as U8
+				dst[o + 18] = b.hi.x0 as U8
+				dst[o + 19] = 255u8
+				dst[o + 20] = r.hi.x1 as U8
+				dst[o + 21] = g.hi.x1 as U8
+				dst[o + 22] = b.hi.x1 as U8
+				dst[o + 23] = 255u8
+				dst[o + 24] = r.hi.x2 as U8
+				dst[o + 25] = g.hi.x2 as U8
+				dst[o + 26] = b.hi.x2 as U8
+				dst[o + 27] = 255u8
+				dst[o + 28] = r.hi.x3 as U8
+				dst[o + 29] = g.hi.x3 as U8
+				dst[o + 30] = b.hi.x3 as U8
+				dst[o + 31] = 255u8
+				x += 8
+			}
+			for x < width {
+				let yVal = (yPlane[yRow + x] as F32 - 16.0 as F32) * 1.164 as F32 + 0.5 as F32
+				let uVal = uPlane[uRow + (x >> 1)] as F32 - 128.0 as F32
+				let vVal = vPlane[vRow + (x >> 1)] as F32 - 128.0 as F32
+				let o = dRow + x * 4
+				dst[o] = ClampU8F32(yVal + 1.596 as F32 * vVal)
+				dst[o + 1] = ClampU8F32(yVal - 0.392 as F32 * uVal - 0.813 as F32 * vVal)
+				dst[o + 2] = ClampU8F32(yVal + 2.017 as F32 * uVal)
+				dst[o + 3] = 255u8
+				x += 1
+			}
+			y += 1
+		}
+		return
+	}
+	if SimdUseVec16() {
+		let v16 = simd.F32x4.Splat(16.0 as F32)
+		let v128 = simd.F32x4.Splat(128.0 as F32)
+		let vHalf = simd.F32x4.Splat(0.5 as F32)
+		let vZero = simd.F32x4.Zero()
+		let v255 = simd.F32x4.Splat(255.0 as F32)
+		let cY = simd.F32x4.Splat(1.164 as F32)
+		let cRv = simd.F32x4.Splat(1.596 as F32)
+		let cGu = simd.F32x4.Splat(-0.392 as F32)
+		let cGv = simd.F32x4.Splat(-0.813 as F32)
+		let cBu = simd.F32x4.Splat(2.017 as F32)
+		var y: I64 = 0
+		for y < height {
+			let yRow = y * strideY
+			let uvRow = y >> 1
+			let uRow = uvRow * strideU
+			let vRow = uvRow * strideV
+			let dRow = y * dstStride
+			var x: I64 = 0
+			for x + 4 <= width {
+				let hx = x >> 1
+				let u0 = uPlane[uRow + hx] as F32
+				let u1 = uPlane[uRow + hx + 1] as F32
+				let vv0 = vPlane[vRow + hx] as F32
+				let vv1 = vPlane[vRow + hx + 1] as F32
+				let yVec = simd.F32x4.New(
+					yPlane[yRow + x] as F32,
+					yPlane[yRow + x + 1] as F32,
+					yPlane[yRow + x + 2] as F32,
+					yPlane[yRow + x + 3] as F32
+				)
+				let uVec = simd.F32x4.New(u0, u0, u1, u1)
+				let vVec = simd.F32x4.New(vv0, vv0, vv1, vv1)
+				let c = yVec.Sub(v16).Fma(cY, vHalf)
+				let d = uVec.Sub(v128)
+				let e = vVec.Sub(v128)
+				let r = e.Fma(cRv, c).Max(vZero).Min(v255)
+				let g = e.Fma(cGv, d.Fma(cGu, c)).Max(vZero).Min(v255)
+				let b = d.Fma(cBu, c).Max(vZero).Min(v255)
+				let o = dRow + x * 4
+				dst[o] = r.x0 as U8
+				dst[o + 1] = g.x0 as U8
+				dst[o + 2] = b.x0 as U8
+				dst[o + 3] = 255u8
+				dst[o + 4] = r.x1 as U8
+				dst[o + 5] = g.x1 as U8
+				dst[o + 6] = b.x1 as U8
+				dst[o + 7] = 255u8
+				dst[o + 8] = r.x2 as U8
+				dst[o + 9] = g.x2 as U8
+				dst[o + 10] = b.x2 as U8
+				dst[o + 11] = 255u8
+				dst[o + 12] = r.x3 as U8
+				dst[o + 13] = g.x3 as U8
+				dst[o + 14] = b.x3 as U8
+				dst[o + 15] = 255u8
+				x += 4
+			}
+			for x < width {
+				let yVal = (yPlane[yRow + x] as F32 - 16.0 as F32) * 1.164 as F32 + 0.5 as F32
+				let uVal = uPlane[uRow + (x >> 1)] as F32 - 128.0 as F32
+				let vVal = vPlane[vRow + (x >> 1)] as F32 - 128.0 as F32
+				let o = dRow + x * 4
+				dst[o] = ClampU8F32(yVal + 1.596 as F32 * vVal)
+				dst[o + 1] = ClampU8F32(yVal - 0.392 as F32 * uVal - 0.813 as F32 * vVal)
+				dst[o + 2] = ClampU8F32(yVal + 2.017 as F32 * uVal)
+				dst[o + 3] = 255u8
+				x += 1
+			}
+			y += 1
+		}
+		return
+	}
+	Yuv420pToRgbaScalar(yPlane, uPlane, vPlane, width, height, strideY, strideU, strideV, var dst, dstStride)
+}
+
+fun Yuv420pToRgbaScalar(
+	yPlane: Slice[U8],
+	uPlane: Slice[U8],
+	vPlane: Slice[U8],
+	width: I64,
+	height: I64,
+	strideY: I64,
+	strideU: I64,
+	strideV: I64,
+	var dst: List[U8],
+	dstStride: I64
+) {
+	var y: I64 = 0
+	for y < height {
+		let yRow = y * strideY
+		let uvRow = y >> 1
+		let uRow = uvRow * strideU
+		let vRow = uvRow * strideV
+		let dRow = y * dstStride
+		var x: I64 = 0
+		for x < width {
+			let yVal = (yPlane[yRow + x] as F32 - 16.0 as F32) * 1.164 as F32 + 0.5 as F32
+			let uVal = uPlane[uRow + (x >> 1)] as F32 - 128.0 as F32
+			let vVal = vPlane[vRow + (x >> 1)] as F32 - 128.0 as F32
+			let o = dRow + x * 4
+			dst[o] = ClampU8F32(yVal + 1.596 as F32 * vVal)
+			dst[o + 1] = ClampU8F32(yVal - 0.392 as F32 * uVal - 0.813 as F32 * vVal)
+			dst[o + 2] = ClampU8F32(yVal + 2.017 as F32 * uVal)
+			dst[o + 3] = 255u8
+			x += 1
+		}
+		y += 1
+	}
+}
+
+fun RgbaToYuv420pKernel(
+	srcRgba: Slice[U8],
+	width: I64,
+	height: I64,
+	srcStride: I64,
+	var dstY: List[U8],
+	var dstU: List[U8],
+	var dstV: List[U8],
+	strideY: I64,
+	strideU: I64,
+	strideV: I64
+) {
+	if SimdUseAvx2() {
+		let cYr = simd.F32x8.Splat(0.256788 as F32)
+		let cYg = simd.F32x8.Splat(0.504129 as F32)
+		let cYb = simd.F32x8.Splat(0.097906 as F32)
+		let v16h = simd.F32x8.Splat(16.5 as F32)
+		let vZero = simd.F32x8.Zero()
+		let v255 = simd.F32x8.Splat(255.0 as F32)
+		var y: I64 = 0
+		for y < height {
+			let sRow = y * srcStride
+			let yRow = y * strideY
+			var x: I64 = 0
+			for x + 8 <= width {
+				let o = sRow + x * 4
+				let rV = simd.F32x8.FromHalves(
+					simd.F32x4.New(
+						srcRgba[o] as F32,
+						srcRgba[o + 4] as F32,
+						srcRgba[o + 8] as F32,
+						srcRgba[o + 12] as F32
+					),
+					simd.F32x4.New(
+						srcRgba[o + 16] as F32,
+						srcRgba[o + 20] as F32,
+						srcRgba[o + 24] as F32,
+						srcRgba[o + 28] as F32
+					)
+				)
+				let gV = simd.F32x8.FromHalves(
+					simd.F32x4.New(
+						srcRgba[o + 1] as F32,
+						srcRgba[o + 5] as F32,
+						srcRgba[o + 9] as F32,
+						srcRgba[o + 13] as F32
+					),
+					simd.F32x4.New(
+						srcRgba[o + 17] as F32,
+						srcRgba[o + 21] as F32,
+						srcRgba[o + 25] as F32,
+						srcRgba[o + 29] as F32
+					)
+				)
+				let bV = simd.F32x8.FromHalves(
+					simd.F32x4.New(
+						srcRgba[o + 2] as F32,
+						srcRgba[o + 6] as F32,
+						srcRgba[o + 10] as F32,
+						srcRgba[o + 14] as F32
+					),
+					simd.F32x4.New(
+						srcRgba[o + 18] as F32,
+						srcRgba[o + 22] as F32,
+						srcRgba[o + 26] as F32,
+						srcRgba[o + 30] as F32
+					)
+				)
+				let yV = rV.Fma(cYr, gV.Fma(cYg, bV.Fma(cYb, v16h))).Max(vZero).Min(v255)
+				dstY[yRow + x] = yV.lo.x0 as U8
+				dstY[yRow + x + 1] = yV.lo.x1 as U8
+				dstY[yRow + x + 2] = yV.lo.x2 as U8
+				dstY[yRow + x + 3] = yV.lo.x3 as U8
+				dstY[yRow + x + 4] = yV.hi.x0 as U8
+				dstY[yRow + x + 5] = yV.hi.x1 as U8
+				dstY[yRow + x + 6] = yV.hi.x2 as U8
+				dstY[yRow + x + 7] = yV.hi.x3 as U8
+				x += 8
+			}
+			for x < width {
+				let o = sRow + x * 4
+				let r = srcRgba[o] as F32
+				let g = srcRgba[o + 1] as F32
+				let b = srcRgba[o + 2] as F32
+				dstY[yRow + x] = ClampU8F32(0.256788 as F32 * r + 0.504129 as F32 * g + 0.097906 as F32 * b + 16.5 as F32)
+				x += 1
+			}
+			y += 1
+		}
+		RgbaToChromaSubsampled(srcRgba, width, height, srcStride, var dstU, var dstV, strideU, strideV)
+		return
+	}
+	var y: I64 = 0
+	for y < height {
+		let sRow = y * srcStride
+		let yRow = y * strideY
+		var x: I64 = 0
+		for x < width {
+			let o = sRow + x * 4
+			let r = srcRgba[o] as F32
+			let g = srcRgba[o + 1] as F32
+			let b = srcRgba[o + 2] as F32
+			dstY[yRow + x] = ClampU8F32(0.256788 as F32 * r + 0.504129 as F32 * g + 0.097906 as F32 * b + 16.5 as F32)
+			x += 1
+		}
+		y += 1
+	}
+	RgbaToChromaSubsampled(srcRgba, width, height, srcStride, var dstU, var dstV, strideU, strideV)
+}
+
+fun RgbaToChromaSubsampled(
+	srcRgba: Slice[U8],
+	width: I64,
+	height: I64,
+	srcStride: I64,
+	var dstU: List[U8],
+	var dstV: List[U8],
+	strideU: I64,
+	strideV: I64
+) {
+	let halfH = height >> 1
+	let halfW = width >> 1
+	var cy: I64 = 0
+	for cy < halfH {
+		let r0 = (cy << 1) * srcStride
+		let r1 = r0 + srcStride
+		let uRow = cy * strideU
+		let vRow = cy * strideV
+		var cx: I64 = 0
+		for cx < halfW {
+			let p = cx << 3
+			let avgR = (srcRgba[r0 + p] as I64 + srcRgba[r0 + p + 4] as I64 + srcRgba[r1 + p] as I64 +
+				srcRgba[r1 + p + 4] as I64) as F32 * 0.25 as F32
+			let avgG = (srcRgba[r0 + p + 1] as I64 + srcRgba[r0 + p + 5] as I64 +
+				srcRgba[r1 + p + 1] as I64 + srcRgba[r1 + p + 5] as I64) as F32 * 0.25 as F32
+			let avgB = (srcRgba[r0 + p + 2] as I64 + srcRgba[r0 + p + 6] as I64 +
+				srcRgba[r1 + p + 2] as I64 + srcRgba[r1 + p + 6] as I64) as F32 * 0.25 as F32
+			dstU[uRow + cx] = ClampU8F32(-(0.148223 as F32) * avgR - 0.290993 as F32 * avgG + 0.439216 as F32 * avgB + 128.5 as F32)
+			dstV[vRow + cx] = ClampU8F32(0.439216 as F32 * avgR - 0.367788 as F32 * avgG - 0.071427 as F32 * avgB + 128.5 as F32)
+			cx += 1
+		}
+		cy += 1
+	}
+}
+
+fun Nv12ToRgbaKernel(
+	yPlane: Slice[U8],
+	uvPlane: Slice[U8],
+	width: I64,
+	height: I64,
+	strideY: I64,
+	strideUv: I64,
+	var dst: List[U8],
+	dstStride: I64
+) {
+	if SimdUseAvx2() {
+		let v16 = simd.F32x8.Splat(16.0 as F32)
+		let v128 = simd.F32x8.Splat(128.0 as F32)
+		let vHalf = simd.F32x8.Splat(0.5 as F32)
+		let vZero = simd.F32x8.Zero()
+		let v255 = simd.F32x8.Splat(255.0 as F32)
+		let cY = simd.F32x8.Splat(1.164 as F32)
+		let cRv = simd.F32x8.Splat(1.596 as F32)
+		let cGu = simd.F32x8.Splat(-0.392 as F32)
+		let cGv = simd.F32x8.Splat(-0.813 as F32)
+		let cBu = simd.F32x8.Splat(2.017 as F32)
+		var y: I64 = 0
+		for y < height {
+			let yRow = y * strideY
+			let uvRow = (y >> 1) * strideUv
+			let dRow = y * dstStride
+			var x: I64 = 0
+			for x + 8 <= width {
+				let yVec = simd.F32x8.FromHalves(
+					simd.F32x4.New(
+						yPlane[yRow + x] as F32,
+						yPlane[yRow + x + 1] as F32,
+						yPlane[yRow + x + 2] as F32,
+						yPlane[yRow + x + 3] as F32
+					),
+					simd.F32x4.New(
+						yPlane[yRow + x + 4] as F32,
+						yPlane[yRow + x + 5] as F32,
+						yPlane[yRow + x + 6] as F32,
+						yPlane[yRow + x + 7] as F32
+					)
+				)
+				let u0 = uvPlane[uvRow + x] as F32
+				let vv0 = uvPlane[uvRow + x + 1] as F32
+				let u1 = uvPlane[uvRow + x + 2] as F32
+				let vv1 = uvPlane[uvRow + x + 3] as F32
+				let u2 = uvPlane[uvRow + x + 4] as F32
+				let vv2 = uvPlane[uvRow + x + 5] as F32
+				let u3 = uvPlane[uvRow + x + 6] as F32
+				let vv3 = uvPlane[uvRow + x + 7] as F32
+				let uVec = simd.F32x8.FromHalves(simd.F32x4.New(u0, u0, u1, u1), simd.F32x4.New(u2, u2, u3, u3))
+				let vVec = simd.F32x8.FromHalves(simd.F32x4.New(vv0, vv0, vv1, vv1), simd.F32x4.New(vv2, vv2, vv3, vv3))
+				let c = yVec.Sub(v16).Fma(cY, vHalf)
+				let d = uVec.Sub(v128)
+				let e = vVec.Sub(v128)
+				let r = e.Fma(cRv, c).Max(vZero).Min(v255)
+				let g = e.Fma(cGv, d.Fma(cGu, c)).Max(vZero).Min(v255)
+				let b = d.Fma(cBu, c).Max(vZero).Min(v255)
+				let o = dRow + x * 4
+				dst[o] = r.lo.x0 as U8
+				dst[o + 1] = g.lo.x0 as U8
+				dst[o + 2] = b.lo.x0 as U8
+				dst[o + 3] = 255u8
+				dst[o + 4] = r.lo.x1 as U8
+				dst[o + 5] = g.lo.x1 as U8
+				dst[o + 6] = b.lo.x1 as U8
+				dst[o + 7] = 255u8
+				dst[o + 8] = r.lo.x2 as U8
+				dst[o + 9] = g.lo.x2 as U8
+				dst[o + 10] = b.lo.x2 as U8
+				dst[o + 11] = 255u8
+				dst[o + 12] = r.lo.x3 as U8
+				dst[o + 13] = g.lo.x3 as U8
+				dst[o + 14] = b.lo.x3 as U8
+				dst[o + 15] = 255u8
+				dst[o + 16] = r.hi.x0 as U8
+				dst[o + 17] = g.hi.x0 as U8
+				dst[o + 18] = b.hi.x0 as U8
+				dst[o + 19] = 255u8
+				dst[o + 20] = r.hi.x1 as U8
+				dst[o + 21] = g.hi.x1 as U8
+				dst[o + 22] = b.hi.x1 as U8
+				dst[o + 23] = 255u8
+				dst[o + 24] = r.hi.x2 as U8
+				dst[o + 25] = g.hi.x2 as U8
+				dst[o + 26] = b.hi.x2 as U8
+				dst[o + 27] = 255u8
+				dst[o + 28] = r.hi.x3 as U8
+				dst[o + 29] = g.hi.x3 as U8
+				dst[o + 30] = b.hi.x3 as U8
+				dst[o + 31] = 255u8
+				x += 8
+			}
+			for x < width {
+				let uvOff = uvRow + (x & -2)
+				let yVal = (yPlane[yRow + x] as F32 - 16.0 as F32) * 1.164 as F32 + 0.5 as F32
+				let uVal = uvPlane[uvOff] as F32 - 128.0 as F32
+				let vVal = uvPlane[uvOff + 1] as F32 - 128.0 as F32
+				let o = dRow + x * 4
+				dst[o] = ClampU8F32(yVal + 1.596 as F32 * vVal)
+				dst[o + 1] = ClampU8F32(yVal - 0.392 as F32 * uVal - 0.813 as F32 * vVal)
+				dst[o + 2] = ClampU8F32(yVal + 2.017 as F32 * uVal)
+				dst[o + 3] = 255u8
+				x += 1
+			}
+			y += 1
+		}
+		return
+	}
+	var y: I64 = 0
+	for y < height {
+		let yRow = y * strideY
+		let uvRow = (y >> 1) * strideUv
+		let dRow = y * dstStride
+		var x: I64 = 0
+		for x < width {
+			let uvOff = uvRow + (x & -2)
+			let yVal = (yPlane[yRow + x] as F32 - 16.0 as F32) * 1.164 as F32 + 0.5 as F32
+			let uVal = uvPlane[uvOff] as F32 - 128.0 as F32
+			let vVal = uvPlane[uvOff + 1] as F32 - 128.0 as F32
+			let o = dRow + x * 4
+			dst[o] = ClampU8F32(yVal + 1.596 as F32 * vVal)
+			dst[o + 1] = ClampU8F32(yVal - 0.392 as F32 * uVal - 0.813 as F32 * vVal)
+			dst[o + 2] = ClampU8F32(yVal + 2.017 as F32 * uVal)
+			dst[o + 3] = 255u8
+			x += 1
+		}
+		y += 1
+	}
+}

@@ -1,0 +1,209 @@
+//! RGBA8888 pixel filter pipeline: bilinear resize, crop, and straight-alpha overlay.
+//!
+//! Architecture-specific SIMD hot loops live in `filter_ops_x64.lin` and `filter_ops_other.lin`
+//! (`@file:When(BuildTarget.ARCH == .X86_64 / != .X86_64)`) to prevent ARM64 stack-pressure
+//! regressions (`ISSUE-108`).
+
+/// Resizes an `RGBA8888` image from `srcW x srcH` to `dstW x dstH` using bilinear interpolation.
+pub fun ResizeRgbaBilinearInto(
+	srcRgba: Slice[U8],
+	srcW: I64,
+	srcH: I64,
+	srcStride: I64,
+	var dst: List[U8],
+	dstW: I64,
+	dstH: I64,
+	dstStride: I64
+) -> Unit ! MediaError {
+	if srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0 {
+		return .Err(ErrNew(.InvalidArgument, "ResizeRgbaBilinearInto: dimensions must be positive"))
+	}
+	let srcRowBytes = match CheckedMulPos(srcW, 4) {
+		.Some(r) => r
+		.None => return .Err(ErrNew(.InvalidArgument, "ResizeRgbaBilinearInto: src row overflow"))
+	}
+	let dstRowBytes = match CheckedMulPos(dstW, 4) {
+		.Some(r) => r
+		.None => return .Err(ErrNew(.InvalidArgument, "ResizeRgbaBilinearInto: dst row overflow"))
+	}
+	if srcStride < srcRowBytes || dstStride < dstRowBytes {
+		return .Err(ErrNew(.InvalidArgument, "ResizeRgbaBilinearInto: stride too small"))
+	}
+	let needSrc = match CheckedSpanBytes(srcStride, srcH, srcRowBytes) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	let needDst = match CheckedSpanBytes(dstStride, dstH, dstRowBytes) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	if srcRgba.Len() < needSrc {
+		return .Err(ErrNew(.InvalidArgument, "ResizeRgbaBilinearInto: source buffer too short"))
+	}
+	if dst.Len() < needDst {
+		return .Err(ErrNew(.InvalidArgument, "ResizeRgbaBilinearInto: destination buffer too short"))
+	}
+	ResizeRgbaBilinearKernel(srcRgba, srcW, srcH, srcStride, var dst, dstW, dstH, dstStride)
+	.Ok(.())
+}
+
+/// Copies the rectangle `[x..x+w, y..y+h)` from `src` into pre-allocated `dst`.
+pub fun CropRgbaInto(
+	src: Slice[U8],
+	srcW: I64,
+	srcH: I64,
+	srcStride: I64,
+	x: I64,
+	y: I64,
+	w: I64,
+	h: I64,
+	var dst: List[U8],
+	dstStride: I64
+) -> Unit ! MediaError {
+	if srcW <= 0 || srcH <= 0 || w <= 0 || h <= 0 {
+		return .Err(ErrNew(.InvalidArgument, "CropRgbaInto: dimensions must be positive"))
+	}
+	if x < 0 || y < 0 || x > srcW || y > srcH || w > srcW - x || h > srcH - y {
+		return .Err(ErrNew(.InvalidArgument, "CropRgbaInto: crop rectangle out of bounds"))
+	}
+	let srcRowBytes = match CheckedMulPos(srcW, 4) {
+		.Some(r) => r
+		.None => return .Err(ErrNew(.InvalidArgument, "CropRgbaInto: src row overflow"))
+	}
+	let dstRowBytes = match CheckedMulPos(w, 4) {
+		.Some(r) => r
+		.None => return .Err(ErrNew(.InvalidArgument, "CropRgbaInto: dst row overflow"))
+	}
+	if srcStride < srcRowBytes || dstStride < dstRowBytes {
+		return .Err(ErrNew(.InvalidArgument, "CropRgbaInto: stride too small"))
+	}
+	let needSrc = match CheckedSpanBytes(srcStride, srcH, srcRowBytes) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	let needDst = match CheckedSpanBytes(dstStride, h, dstRowBytes) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	if src.Len() < needSrc {
+		return .Err(ErrNew(.InvalidArgument, "CropRgbaInto: source buffer too short"))
+	}
+	if dst.Len() < needDst {
+		return .Err(ErrNew(.InvalidArgument, "CropRgbaInto: destination buffer too short"))
+	}
+	let xOff = x * 4
+	var row: I64 = 0
+	for row < h {
+		let sOff = (y + row) * srcStride + xOff
+		let dOff = row * dstStride
+		CopyRowBytesSimd(src, sOff, var dst, dOff, dstRowBytes)
+		row += 1
+	}
+	.Ok(.())
+}
+
+/// Exact integer division by 255 for `0 <= v <= 65025` (zero-error vs `(v + 127) / 255`).
+@NoGC
+fun Div255Fast(v: I64) -> I64 {
+	let t = v + 128
+	(t + (t >> 8)) >> 8
+}
+
+/// Composites straight-alpha `RGBA8888` `src` onto `dst` at `(x, y)` with bounds clipping.
+pub fun OverlayRgbaInto(
+	var dst: List[U8],
+	dstW: I64,
+	dstH: I64,
+	dstStride: I64,
+	src: Slice[U8],
+	srcW: I64,
+	srcH: I64,
+	srcStride: I64,
+	x: I64,
+	y: I64
+) -> Unit ! MediaError {
+	if dstW <= 0 || dstH <= 0 || srcW <= 0 || srcH <= 0 {
+		return .Err(ErrNew(.InvalidArgument, "OverlayRgbaInto: dimensions must be positive"))
+	}
+	let dstRowBytes = match CheckedMulPos(dstW, 4) {
+		.Some(r) => r
+		.None => return .Err(ErrNew(.InvalidArgument, "OverlayRgbaInto: dst row overflow"))
+	}
+	let srcRowBytes = match CheckedMulPos(srcW, 4) {
+		.Some(r) => r
+		.None => return .Err(ErrNew(.InvalidArgument, "OverlayRgbaInto: src row overflow"))
+	}
+	if dstStride < dstRowBytes || srcStride < srcRowBytes {
+		return .Err(ErrNew(.InvalidArgument, "OverlayRgbaInto: stride too small"))
+	}
+	let needDst = match CheckedSpanBytes(dstStride, dstH, dstRowBytes) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	let needSrc = match CheckedSpanBytes(srcStride, srcH, srcRowBytes) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	if dst.Len() < needDst || src.Len() < needSrc {
+		return .Err(ErrNew(.InvalidArgument, "OverlayRgbaInto: buffer too short"))
+	}
+	let x0 = if x < 0 { 0 } else { x }
+	let y0 = if y < 0 { 0 } else { y }
+	let x1 = if x > dstW - srcW { dstW } else { x + srcW }
+	let y1 = if y > dstH - srcH { dstH } else { y + srcH }
+	if x0 >= x1 || y0 >= y1 {
+		return .Ok(.())
+	}
+	var dy = y0
+	for dy < y1 {
+		let sy = dy - y
+		let sRow = sy * srcStride
+		let dRow = dy * dstStride
+		var dx = x0
+		for dx < x1 {
+			let sx = dx - x
+			let so = sRow + sx * 4
+			let doff = dRow + dx * 4
+			let sa = src[so + 3] as I64
+			if sa == 255 {
+				dst[doff] = src[so]
+				dst[doff + 1] = src[so + 1]
+				dst[doff + 2] = src[so + 2]
+				dst[doff + 3] = 255u8
+			} else if sa > 0 {
+				let sr = src[so] as I64
+				let sg = src[so + 1] as I64
+				let sb = src[so + 2] as I64
+				let dr = dst[doff] as I64
+				let dg = dst[doff + 1] as I64
+				let db = dst[doff + 2] as I64
+				let da = dst[doff + 3] as I64
+				let invSa = 255 - sa
+				let outA = sa + Div255Fast(da * invSa)
+				if outA > 0 {
+					let pr = sr * sa + Div255Fast(dr * da * invSa)
+					let pg = sg * sa + Div255Fast(dg * da * invSa)
+					let pb = sb * sa + Div255Fast(db * da * invSa)
+					dst[doff] = ClampI64U8((pr + (outA >> 1)) / outA)
+					dst[doff + 1] = ClampI64U8((pg + (outA >> 1)) / outA)
+					dst[doff + 2] = ClampI64U8((pb + (outA >> 1)) / outA)
+					dst[doff + 3] = outA as U8
+				}
+			}
+			dx += 1
+		}
+		dy += 1
+	}
+	.Ok(.())
+}
+
+@NoGC
+fun ClampI64U8(v: I64) -> U8 {
+	if v <= 0 {
+		return 0u8
+	}
+	if v >= 255 {
+		return 255u8
+	}
+	v as U8
+}

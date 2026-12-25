@@ -1,0 +1,178 @@
+//! x86_64 SIMD bilinear resize & row-copy kernels (`AVX2 F32x8/U8x32` / `SSE4.2 F32x4/U8x16` / scalar).
+@file:NoGC
+@file:When(BuildTarget.ARCH == .X86_64)
+
+import core.cpu
+import core.simd
+
+fun CopyRowBytesSimd(src: Slice[U8], srcOff: I64, var dst: List[U8], dstOff: I64, len: I64) {
+	var i: I64 = 0
+	if cpu.Has(.Avx2) {
+		for i + 32 <= len {
+			let v = simd.U8x32.LoadSlice(src, srcOff + i)
+			v.StoreList(dst, dstOff + i)
+			i += 32
+		}
+		for i + 16 <= len {
+			let v = simd.U8x16.LoadSlice(src, srcOff + i)
+			v.StoreList(dst, dstOff + i)
+			i += 16
+		}
+	} else if cpu.Has(.Sse42) {
+		for i + 16 <= len {
+			let v = simd.U8x16.LoadSlice(src, srcOff + i)
+			v.StoreList(dst, dstOff + i)
+			i += 16
+		}
+	}
+	for i < len {
+		dst[dstOff + i] = src[srcOff + i]
+		i += 1
+	}
+}
+
+fun ResizeRgbaBilinearKernel(
+	src: Slice[U8],
+	srcW: I64,
+	srcH: I64,
+	srcStride: I64,
+	var dst: List[U8],
+	dstW: I64,
+	dstH: I64,
+	dstStride: I64
+) {
+	let scaleX = if dstW > 1 {
+		(srcW - 1) as F32 / (dstW - 1) as F32
+	} else {
+		0.0 as F32
+	}
+	let scaleY = if dstH > 1 {
+		(srcH - 1) as F32 / (dstH - 1) as F32
+	} else {
+		0.0 as F32
+	}
+	let useAvx2 = cpu.Has(.Avx2)
+	let maxX = srcW - 1
+	let maxY = srcH - 1
+	var dy: I64 = 0
+	for dy < dstH {
+		let syF = dy as F32 * scaleY
+		var sy0 = syF as I64
+		if sy0 < 0 {
+			sy0 = 0
+		}
+		if sy0 > maxY {
+			sy0 = maxY
+		}
+		let sy1 = if sy0 + 1 <= maxY { sy0 + 1 } else { maxY }
+		let fy = syF - sy0 as F32
+		let ify = 1.0 as F32 - fy
+		let sRow0 = sy0 * srcStride
+		let sRow1 = sy1 * srcStride
+		let dRow = dy * dstStride
+		var dx: I64 = 0
+		if useAvx2 {
+			let vOne = simd.F32x8.Splat(1.0 as F32)
+			let vFy = simd.F32x8.Splat(fy)
+			let vIfy = simd.F32x8.Splat(ify)
+			let vHalf = simd.F32x8.Splat(0.5 as F32)
+			let vZero = simd.F32x8.Zero()
+			let v255 = simd.F32x8.Splat(255.0 as F32)
+			for dx + 2 <= dstW {
+				let sxF0 = dx as F32 * scaleX
+				var sx0a = sxF0 as I64
+				if sx0a < 0 {
+					sx0a = 0
+				}
+				if sx0a > maxX {
+					sx0a = maxX
+				}
+				let sx1a = if sx0a + 1 <= maxX { sx0a + 1 } else { maxX }
+				let fxa = sxF0 - sx0a as F32
+
+				let sxF1 = (dx + 1) as F32 * scaleX
+				var sx0b = sxF1 as I64
+				if sx0b < 0 {
+					sx0b = 0
+				}
+				if sx0b > maxX {
+					sx0b = maxX
+				}
+				let sx1b = if sx0b + 1 <= maxX { sx0b + 1 } else { maxX }
+				let fxb = sxF1 - sx0b as F32
+
+				let o00a = sRow0 + sx0a * 4
+				let o10a = sRow0 + sx1a * 4
+				let o01a = sRow1 + sx0a * 4
+				let o11a = sRow1 + sx1a * 4
+				let o00b = sRow0 + sx0b * 4
+				let o10b = sRow0 + sx1b * 4
+				let o01b = sRow1 + sx0b * 4
+				let o11b = sRow1 + sx1b * 4
+
+				let p00 = simd.F32x8.FromHalves(
+					simd.F32x4.New(src[o00a] as F32, src[o00a + 1] as F32, src[o00a + 2] as F32, src[o00a + 3] as F32),
+					simd.F32x4.New(src[o00b] as F32, src[o00b + 1] as F32, src[o00b + 2] as F32, src[o00b + 3] as F32)
+				)
+				let p10 = simd.F32x8.FromHalves(
+					simd.F32x4.New(src[o10a] as F32, src[o10a + 1] as F32, src[o10a + 2] as F32, src[o10a + 3] as F32),
+					simd.F32x4.New(src[o10b] as F32, src[o10b + 1] as F32, src[o10b + 2] as F32, src[o10b + 3] as F32)
+				)
+				let p01 = simd.F32x8.FromHalves(
+					simd.F32x4.New(src[o01a] as F32, src[o01a + 1] as F32, src[o01a + 2] as F32, src[o01a + 3] as F32),
+					simd.F32x4.New(src[o01b] as F32, src[o01b + 1] as F32, src[o01b + 2] as F32, src[o01b + 3] as F32)
+				)
+				let p11 = simd.F32x8.FromHalves(
+					simd.F32x4.New(src[o11a] as F32, src[o11a + 1] as F32, src[o11a + 2] as F32, src[o11a + 3] as F32),
+					simd.F32x4.New(src[o11b] as F32, src[o11b + 1] as F32, src[o11b + 2] as F32, src[o11b + 3] as F32)
+				)
+				let vFx = simd.F32x8.FromHalves(simd.F32x4.Splat(fxa), simd.F32x4.Splat(fxb))
+				let vIfx = vOne.Sub(vFx)
+				let topRow = p00.Mul(vIfx).Add(p10.Mul(vFx))
+				let botRow = p01.Mul(vIfx).Add(p11.Mul(vFx))
+				let res = topRow.Mul(vIfy).Add(botRow.Mul(vFy)).Add(vHalf).Max(vZero).Min(v255)
+				let doff = dRow + dx * 4
+				dst[doff] = res.lo.x0 as U8
+				dst[doff + 1] = res.lo.x1 as U8
+				dst[doff + 2] = res.lo.x2 as U8
+				dst[doff + 3] = res.lo.x3 as U8
+				dst[doff + 4] = res.hi.x0 as U8
+				dst[doff + 5] = res.hi.x1 as U8
+				dst[doff + 6] = res.hi.x2 as U8
+				dst[doff + 7] = res.hi.x3 as U8
+				dx += 2
+			}
+		}
+		for dx < dstW {
+			let sxF = dx as F32 * scaleX
+			var sx0 = sxF as I64
+			if sx0 < 0 {
+				sx0 = 0
+			}
+			if sx0 > maxX {
+				sx0 = maxX
+			}
+			let sx1 = if sx0 + 1 <= maxX { sx0 + 1 } else { maxX }
+			let fx = sxF - sx0 as F32
+			let ifx = 1.0 as F32 - fx
+			let w00 = ifx * ify
+			let w10 = fx * ify
+			let w01 = ifx * fy
+			let w11 = fx * fy
+			let o00 = sRow0 + sx0 * 4
+			let o10 = sRow0 + sx1 * 4
+			let o01 = sRow1 + sx0 * 4
+			let o11 = sRow1 + sx1 * 4
+			let doff = dRow + dx * 4
+			var c: I64 = 0
+			for c < 4 {
+				let v = src[o00 + c] as F32 * w00 + src[o10 + c] as F32 * w10 +
+					src[o01 + c] as F32 * w01 + src[o11 + c] as F32 * w11 + 0.5 as F32
+				dst[doff + c] = ClampU8F32(v)
+				c += 1
+			}
+			dx += 1
+		}
+		dy += 1
+	}
+}

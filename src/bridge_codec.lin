@@ -1,0 +1,210 @@
+//! Pure-Lin codec bridge connecting `media` containers/frames with `image`, `audio`, and `mp3`.
+
+import audio
+import image
+import mp3
+
+/// Wraps an `image.Image` (RGBA8888) into a `VideoFrame` with limits enforcement.
+pub fun VideoFrameFromImage(img: image.Image, pts: I64, limits: MediaLimits) -> VideoFrame ! MediaError {
+	match ValidateFrameDims(img.width, img.height, limits, false) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(e)
+	}
+	let expected = img.width * img.height * 4
+	if img.pixels.Len() != expected {
+		return .Err(ErrNew(.CodecBridgeError, "image pixel buffer length mismatch"))
+	}
+	.Ok(VideoFrame{
+		width: img.width
+		height: img.height
+		format: .Rgba8888
+		data: CloneList(img.pixels)
+		strideY: img.width * 4
+		strideU: 0
+		strideV: 0
+		pts: pts
+	})
+}
+
+/// Encodes a `VideoFrame` to PNG bytes via `image.EncodePng`.
+pub fun EncodeFramePng(frame: VideoFrame) -> List[U8] ! MediaError {
+	let img = match frame.ToImage() {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	match image.EncodePng(img) {
+		.Ok(bytes) => .Ok(bytes)
+		.Err(msg) => .Err(ErrNew(.CodecBridgeError, msg))
+	}
+}
+
+/// Encodes a `VideoFrame` to JPEG bytes via `image.EncodeJpeg`.
+pub fun EncodeFrameJpeg(frame: VideoFrame, quality: I64) -> List[U8] ! MediaError {
+	let img = match frame.ToImage() {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	match image.EncodeJpeg(img, quality) {
+		.Ok(bytes) => .Ok(bytes)
+		.Err(msg) => .Err(ErrNew(.CodecBridgeError, msg))
+	}
+}
+
+/// Decodes PNG/JPEG/WebP image bytes via `image.Decode` into a `VideoFrame`.
+pub fun DecodeImageToFrame(data: Slice[U8], pts: I64, limits: MediaLimits) -> VideoFrame ! MediaError {
+	if data.Len() > limits.maxInputBytes {
+		return .Err(ErrNew(.LimitExceeded, "encoded image exceeds maxInputBytes"))
+	}
+	let list = CloneBytes(data)
+	match image.Decode(list) {
+		.Ok(img) => VideoFrameFromImage(img, pts, limits)
+		.Err(msg) => .Err(ErrNew(.CodecBridgeError, msg))
+	}
+}
+
+/// Wraps an `audio.AudioBuffer` as a 16-bit PCM WAV byte payload inside a `MediaPacket`.
+pub fun AudioBufferToWavPacket(buf: audio.AudioBuffer, trackId: I32, pts: I64) -> MediaPacket ! MediaError {
+	match audio.EncodeWav16(buf) {
+		.Ok(wav) => .Ok(MediaPacket{
+			trackId: trackId
+			pts: pts
+			dts: pts
+			duration: audio.FrameCount(buf)
+			keyframe: true
+			data: wav
+		})
+		.Err(e) => .Err(ErrNew(.CodecBridgeError, e.ToString()))
+	}
+}
+
+/// Inspects an MP3 byte slice via `mp3.InspectMp3` and returns a populated `MediaTrack`.
+pub fun Mp3TrackFromBytes(trackId: I32, data: Slice[U8]) -> MediaTrack ! MediaError {
+	match mp3.InspectMp3(data) {
+		.Ok(info) => .Ok(MediaTrack{
+			id: trackId
+			kind: .Audio
+			codecTag: "mp3 "
+			timebaseNum: 1
+			timebaseDen: if info.sampleRate > 0 {
+				info.sampleRate
+			} else {
+				44100
+			}
+			sampleRate: info.sampleRate
+			channels: info.channels
+			durationTicks: 0
+			extraData: []
+		})
+		.Err(e) => .Err(ErrNew(.CodecBridgeError, e.ToString()))
+	}
+}
+
+/// Muxes a sequence of RGBA `VideoFrame`s into an animated GIF (`GIF89a`).
+pub fun EncodeFramesToGif(
+	frames: List[VideoFrame],
+	delayMs: I64,
+	loopCount: I64,
+	limits: MediaLimits
+) -> List[U8] ! MediaError {
+	if frames.Len() == 0 {
+		return .Err(ErrNew(.InvalidArgument, "EncodeFramesToGif: at least one frame required"))
+	}
+	if frames.Len() > limits.maxAnimFrames {
+		return .Err(ErrNew(.LimitExceeded, "frame count exceeds maxAnimFrames"))
+	}
+	let first = frames[0]
+	var mux = match Muxer.NewWithLimits(.Gif, limits) {
+		.Ok(m) => m
+		.Err(e) => return .Err(e)
+	}
+	let tid = match mux.AddTrack(MediaTrack{
+		id: 1
+		kind: .Video
+		codecTag: "gif "
+		timebaseNum: 1
+		timebaseDen: 1000
+		width: first.width
+		height: first.height
+		durationTicks: loopCount
+	}) {
+		.Ok(id) => id
+		.Err(e) => return .Err(e)
+	}
+	var pts: I64 = 0
+	var i: I64 = 0
+	for i < frames.Len() {
+		let img = match frames[i].ToImage() {
+			.Ok(im) => im
+			.Err(e) => return .Err(e)
+		}
+		match mux.WritePacket(MediaPacket{
+			trackId: tid
+			pts: pts
+			dts: pts
+			duration: delayMs
+			keyframe: true
+			data: img.pixels
+		}) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(e)
+		}
+		pts += delayMs
+		i += 1
+	}
+	mux.Finish()
+}
+
+/// Muxes a sequence of RGBA `VideoFrame`s into an animated PNG (`APNG`).
+pub fun EncodeFramesToApng(
+	frames: List[VideoFrame],
+	delayMs: I64,
+	loopCount: I64,
+	limits: MediaLimits
+) -> List[U8] ! MediaError {
+	if frames.Len() == 0 {
+		return .Err(ErrNew(.InvalidArgument, "EncodeFramesToApng: at least one frame required"))
+	}
+	if frames.Len() > limits.maxAnimFrames {
+		return .Err(ErrNew(.LimitExceeded, "frame count exceeds maxAnimFrames"))
+	}
+	let first = frames[0]
+	var mux = match Muxer.NewWithLimits(.Apng, limits) {
+		.Ok(m) => m
+		.Err(e) => return .Err(e)
+	}
+	let tid = match mux.AddTrack(MediaTrack{
+		id: 1
+		kind: .Video
+		codecTag: "apng"
+		timebaseNum: 1
+		timebaseDen: 1000
+		width: first.width
+		height: first.height
+		durationTicks: loopCount
+	}) {
+		.Ok(id) => id
+		.Err(e) => return .Err(e)
+	}
+	var pts: I64 = 0
+	var i: I64 = 0
+	for i < frames.Len() {
+		let img = match frames[i].ToImage() {
+			.Ok(im) => im
+			.Err(e) => return .Err(e)
+		}
+		match mux.WritePacket(MediaPacket{
+			trackId: tid
+			pts: pts
+			dts: pts
+			duration: delayMs
+			keyframe: true
+			data: img.pixels
+		}) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(e)
+		}
+		pts += delayMs
+		i += 1
+	}
+	mux.Finish()
+}

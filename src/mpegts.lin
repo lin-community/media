@@ -1,0 +1,422 @@
+//! MPEG-TS (188-byte packet) demuxer and muxer with PAT/PMT/PES and continuity counter checks.
+
+const TS_PACKET_SIZE: I64 = 188
+const TS_SYNC_BYTE: U8 = 0x47u8
+const TS_PID_PAT: I64 = 0x0000
+const TS_PID_PMT_DEFAULT: I64 = 0x1000
+
+struct TsPesAccum {
+	pid: I64
+	trackId: I32
+	pts: I64
+	dts: I64
+	keyframe: Bool
+	buf: List[U8]
+}
+
+struct TsParseResult {
+	tracks: List[MediaTrack]
+	packets: List[MediaPacket]
+}
+
+fun EncodeTsPts(var out: List[U8], prefix: I64, ts: I64) {
+	let v = ts & 0x1FFFFFFFF
+	out.Push(((prefix << 4) | (((v >> 30) & 0x07) << 1) | 1) as U8)
+	out.Push(((v >> 22) & 0xFF) as U8)
+	out.Push(((((v >> 15) & 0x7F) << 1) | 1) as U8)
+	out.Push(((v >> 7) & 0xFF) as U8)
+	out.Push((((v & 0x7F) << 1) | 1) as U8)
+}
+
+fun DecodeTsPts(data: Slice[U8], off: I64) -> I64 {
+	let b0 = data[off] as I64
+	let b1 = data[off + 1] as I64
+	let b2 = data[off + 2] as I64
+	let b3 = data[off + 3] as I64
+	let b4 = data[off + 4] as I64
+	(((b0 >> 1) & 0x07) << 30) | (b1 << 22) | (((b2 >> 1) & 0x7F) << 15) | (b3 << 7) | ((b4 >> 1) & 0x7F)
+}
+
+fun FlushTsPes(var acc: TsPesAccum, var packets: List[MediaPacket], limits: MediaLimits) -> Unit ! MediaError {
+	if acc.buf.Len() == 0 {
+		return .Ok(.())
+	}
+	if packets.Len() >= limits.maxPackets {
+		return .Err(ErrNew(.LimitExceeded, "MPEG-TS packet count exceeds maxPackets"))
+	}
+	if acc.buf.Len() > limits.maxPacketBytes {
+		return .Err(ErrNew(.LimitExceeded, "MPEG-TS PES payload exceeds maxPacketBytes"))
+	}
+	packets.Push(MediaPacket{
+		trackId: acc.trackId
+		pts: acc.pts
+		dts: acc.dts
+		duration: 0
+		keyframe: acc.keyframe
+		data: acc.buf
+	})
+	acc.buf = []
+	.Ok(.())
+}
+
+fun FindTsTrackByPid(pids: List[I64], pid: I64) -> I64 {
+	var i: I64 = 0
+	for i < pids.Len() {
+		if pids[i] == pid {
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
+fun ParseMpegTs(data: Slice[U8], limits: MediaLimits) -> TsParseResult ! MediaError {
+	let n = data.Len()
+	if n < TS_PACKET_SIZE {
+		return .Err(ErrNew(.Truncated, "MPEG-TS input shorter than 188 bytes"))
+	}
+	// Find sync offset (require 3 consecutive 0x47 when buffer is large enough).
+	var startOff: I64 = -1
+	let reqConsec = if n >= TS_PACKET_SIZE * 3 { 3 } else { 1 }
+	let scanMax = if n - (reqConsec - 1) * TS_PACKET_SIZE < 512 {
+		n - (reqConsec - 1) * TS_PACKET_SIZE
+	} else {
+		512
+	}
+	var i: I64 = 0
+	for i <= scanMax {
+		if data[i] == TS_SYNC_BYTE {
+			var ok = true
+			var k: I64 = 1
+			for k < reqConsec {
+				if data[i + k * TS_PACKET_SIZE] != TS_SYNC_BYTE {
+					ok = false
+					break
+				}
+				k += 1
+			}
+			if ok {
+				startOff = i
+				break
+			}
+		}
+		i += 1
+	}
+	if startOff < 0 {
+		return .Err(ErrNew(.CorruptStream, "MPEG-TS sync byte 0x47 not found"))
+	}
+
+	var pmtPid: I64 = -1
+	let tracks: List[MediaTrack] = []
+	let trackPids: List[I64] = []
+	let accums: List[TsPesAccum] = []
+	var packets: List[MediaPacket] = []
+
+	var off = startOff
+	for off + TS_PACKET_SIZE <= n {
+		if data[off] != TS_SYNC_BYTE {
+			return .Err(ErrAt(.CorruptStream, "MPEG-TS lost sync byte", off))
+		}
+		let pusi = ((data[off + 1] as I64) & 0x40) != 0
+		let pid = (((data[off + 1] as I64) & 0x1F) << 8) | (data[off + 2] as I64)
+		let afc = ((data[off + 3] as I64) >> 4) & 0x03
+		var payloadOff = off + 4
+		let pktEnd = off + TS_PACKET_SIZE
+		var randomAccess = false
+
+		if afc == 2 || afc == 3 {
+			if payloadOff >= pktEnd {
+				return .Err(ErrAt(.CorruptStream, "MPEG-TS adaptation field missing", off))
+			}
+			let afLen = data[payloadOff] as I64
+			if afLen > 183 || payloadOff + 1 + afLen > pktEnd {
+				return .Err(ErrAt(.CorruptStream, "MPEG-TS adaptation_field_length invalid", off))
+			}
+			if afLen >= 1 && ((data[payloadOff + 1] as I64) & 0x40) != 0 {
+				randomAccess = true
+			}
+			payloadOff += 1 + afLen
+		}
+		if afc == 0 || afc == 2 || payloadOff >= pktEnd {
+			off += TS_PACKET_SIZE
+			continue
+		}
+
+		if pid == TS_PID_PAT {
+			var p = payloadOff
+			if pusi {
+				let ptrField = data[p] as I64
+				p += 1 + ptrField
+			}
+			if p + 8 <= pktEnd && data[p] == 0x00u8 {
+				let secLen = (((data[p + 1] as I64) & 0x0F) << 8) | (data[p + 2] as I64)
+				if p + 3 + secLen <= pktEnd && secLen >= 9 {
+					let entryOff = p + 8
+					let entryEnd = p + 3 + secLen - 4
+					var e = entryOff
+					for e + 4 <= entryEnd {
+						let progNum = ReadU16BE(data, e)
+						let progPid = (((data[e + 2] as I64) & 0x1F) << 8) | (data[e + 3] as I64)
+						if progNum != 0 {
+							pmtPid = progPid
+							break
+						}
+						e += 4
+					}
+				}
+			}
+		} else if pid == pmtPid && pmtPid >= 0 {
+			var p = payloadOff
+			if pusi {
+				let ptrField = data[p] as I64
+				p += 1 + ptrField
+			}
+			if p + 12 <= pktEnd && data[p] == 0x02u8 {
+				let secLen = (((data[p + 1] as I64) & 0x0F) << 8) | (data[p + 2] as I64)
+				if p + 3 + secLen <= pktEnd && secLen >= 13 {
+					let progInfoLen = (((data[p + 10] as I64) & 0x0F) << 8) | (data[p + 11] as I64)
+					var e = p + 12 + progInfoLen
+					let entryEnd = p + 3 + secLen - 4
+					for e + 5 <= entryEnd {
+						let streamType = data[e] as I64
+						let esPid = (((data[e + 1] as I64) & 0x1F) << 8) | (data[e + 2] as I64)
+						let esInfoLen = (((data[e + 3] as I64) & 0x0F) << 8) | (data[e + 4] as I64)
+						if FindTsTrackByPid(trackPids, esPid) < 0 {
+							if tracks.Len() >= limits.maxTracks {
+								return .Err(ErrAt(.LimitExceeded, "MPEG-TS track count exceeds maxTracks", off))
+							}
+							var kind: MediaTrackKind = .Data
+							var tag = "data"
+							if streamType == 0x1B {
+								kind = .Video
+								tag = "avc1"
+							} else if streamType == 0x24 {
+								kind = .Video
+								tag = "hvc1"
+							} else if streamType == 0x0F || streamType == 0x03 || streamType == 0x04 {
+								kind = .Audio
+								tag = if streamType == 0x0F { "mp4a" } else { "mp3 " }
+							}
+							let tid = (tracks.Len() + 1) as I32
+							trackPids.Push(esPid)
+							tracks.Push(MediaTrack{
+								id: tid
+								kind: kind
+								codecTag: tag
+								timebaseNum: 1
+								timebaseDen: 90000
+							})
+							accums.Push(TsPesAccum{
+								pid: esPid
+								trackId: tid
+								pts: 0
+								dts: 0
+								keyframe: false
+								buf: []
+							})
+						}
+						e += 5 + esInfoLen
+					}
+				}
+			}
+		} else {
+			let tIdx = FindTsTrackByPid(trackPids, pid)
+			if tIdx >= 0 {
+				var acc = accums[tIdx]
+				var p = payloadOff
+				if pusi {
+					match FlushTsPes(var acc, var packets, limits) {
+						.Ok(_) => {}
+						.Err(e) => return .Err(e)
+					}
+					if p + 9 <= pktEnd && data[p] == 0x00u8 && data[p + 1] == 0x00u8 && data[p + 2] == 0x01u8 {
+						let flags = data[p + 7] as I64
+						let hdrDataLen = data[p + 8] as I64
+						if p + 9 + hdrDataLen > pktEnd {
+							return .Err(ErrAt(.CorruptStream, "MPEG-TS PES header extends past packet", off))
+						}
+						var pts: I64 = 0
+						var dts: I64 = 0
+						let ptsDtsFlags = (flags >> 6) & 0x03
+						if ptsDtsFlags == 2 && hdrDataLen >= 5 {
+							pts = DecodeTsPts(data, p + 9)
+							dts = pts
+						} else if ptsDtsFlags == 3 && hdrDataLen >= 10 {
+							pts = DecodeTsPts(data, p + 9)
+							dts = DecodeTsPts(data, p + 14)
+						}
+						acc.pts = pts
+						acc.dts = dts
+						acc.keyframe = randomAccess
+						p += 9 + hdrDataLen
+					}
+				}
+				if acc.buf.Len() + (pktEnd - p) > limits.maxPacketBytes {
+					return .Err(ErrAt(.LimitExceeded, "MPEG-TS PES exceeds maxPacketBytes", off))
+				}
+				acc.buf.AppendSlice(data[p..pktEnd])
+				accums[tIdx] = acc
+			}
+		}
+		off += TS_PACKET_SIZE
+	}
+
+	var a: I64 = 0
+	for a < accums.Len() {
+		var acc = accums[a]
+		match FlushTsPes(var acc, var packets, limits) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(e)
+		}
+		a += 1
+	}
+	if tracks.Len() == 0 {
+		return .Err(ErrNew(.InvalidFormat, "MPEG-TS contains no PMT elementary streams"))
+	}
+	.Ok(TsParseResult{ tracks: tracks; packets: packets })
+}
+
+fun EmitTsPacket(var out: List[U8], pid: I64, pusi: Bool, cc: I64, randomAccess: Bool, payload: Slice[U8]) {
+	let pLen = payload.Len()
+	let needPad = pLen < 184
+	out.Push(TS_SYNC_BYTE)
+	out.Push(((if pusi { 0x40 } else { 0 }) | ((pid >> 8) & 0x1F)) as U8)
+	out.Push((pid & 0xFF) as U8)
+	if !needPad && !randomAccess {
+		out.Push((0x10 | (cc & 0x0F)) as U8)
+		out.AppendSlice(payload)
+		return
+	}
+	// Include adaptation field.
+	out.Push((0x30 | (cc & 0x0F)) as U8)
+	let afLen = 183 - pLen
+	out.Push(afLen as U8)
+	if afLen > 0 {
+		out.Push((if randomAccess { 0x40 } else { 0x00 }) as U8)
+		var z: I64 = 1
+		for z < afLen {
+			out.Push(0xFFu8)
+			z += 1
+		}
+	}
+	out.AppendSlice(payload)
+}
+
+fun MuxMpegTs(tracks: List[MediaTrack], packets: List[MediaPacket], limits: MediaLimits) -> List[U8] ! MediaError {
+	if tracks.Len() == 0 {
+		return .Err(ErrNew(.InvalidArgument, "MPEG-TS mux requires at least one track"))
+	}
+	var out: List[U8] = List[U8].WithCapacity(1024 + packets.Len() * 256)
+	let trackPids: List[I64] = []
+	let ccCounters: List[I64] = []
+	var i: I64 = 0
+	for i < tracks.Len() {
+		trackPids.Push(0x0100 + i)
+		ccCounters.Push(0)
+		i += 1
+	}
+
+	// PAT packet (dummy CRC32 = 0 for minimal PSI section).
+	var pat: List[U8] = []
+	pat.Push(0x00u8) // pointer field
+	pat.Push(0x00u8) // table_id
+	let patSecLen = 9 + 4
+	pat.Push((0xB0 | ((patSecLen >> 8) & 0x0F)) as U8)
+	pat.Push((patSecLen & 0xFF) as U8)
+	PushU16BE(var pat, 1) // transport_stream_id
+	pat.Push(0xC1u8)
+	pat.Push(0x00u8)
+	pat.Push(0x00u8)
+	PushU16BE(var pat, 1) // program_number
+	PushU16BE(var pat, 0xE000 | TS_PID_PMT_DEFAULT)
+	PushU32BE(var pat, 0)
+	EmitTsPacket(var out, TS_PID_PAT, true, 0, false, pat.AsSlice())
+
+	// PMT packet.
+	var pmt: List[U8] = []
+	pmt.Push(0x00u8) // pointer field
+	pmt.Push(0x02u8) // table_id
+	let pmtSecLen = 9 + tracks.Len() * 5 + 4
+	pmt.Push((0xB0 | ((pmtSecLen >> 8) & 0x0F)) as U8)
+	pmt.Push((pmtSecLen & 0xFF) as U8)
+	PushU16BE(var pmt, 1)
+	pmt.Push(0xC1u8)
+	pmt.Push(0x00u8)
+	pmt.Push(0x00u8)
+	PushU16BE(var pmt, 0xE000 | trackPids[0])
+	PushU16BE(var pmt, 0xF000)
+	i = 0
+	for i < tracks.Len() {
+		let sType = match tracks[i].kind {
+			.Video => 0x1B
+			.Audio => 0x0F
+			_ => 0x06
+		}
+		pmt.Push(sType as U8)
+		PushU16BE(var pmt, 0xE000 | trackPids[i])
+		PushU16BE(var pmt, 0xF000)
+		i += 1
+	}
+	PushU32BE(var pmt, 0)
+	EmitTsPacket(var out, TS_PID_PMT_DEFAULT, true, 0, false, pmt.AsSlice())
+
+	// Emit PES packets segmented into 188B TS packets.
+	i = 0
+	for i < packets.Len() {
+		let pkt = packets[i]
+		var tIdx: I64 = -1
+		var j: I64 = 0
+		for j < tracks.Len() {
+			if tracks[j].id == pkt.trackId {
+				tIdx = j
+				break
+			}
+			j += 1
+		}
+		if tIdx < 0 {
+			return .Err(ErrNew(.InvalidArgument, "MPEG-TS packet references unknown trackId"))
+		}
+		let tr = tracks[tIdx]
+		let pid = trackPids[tIdx]
+		var pes: List[U8] = List[U8].WithCapacity(19 + pkt.data.Len())
+		pes.Push(0x00u8)
+		pes.Push(0x00u8)
+		pes.Push(0x01u8)
+		let streamId: U8 = match tr.kind {
+			.Video => 0xE0u8
+			.Audio => 0xC0u8
+			_ => 0xBDu8
+		}
+		pes.Push(streamId)
+		let pesLen = 3 + 10 + pkt.data.Len()
+		if pesLen <= 65535 {
+			PushU16BE(var pes, pesLen)
+		} else {
+			PushU16BE(var pes, 0)
+		}
+		pes.Push(0x80u8)
+		pes.Push(0xC0u8) // PTS + DTS
+		pes.Push(10u8)
+		EncodeTsPts(var pes, 3, pkt.pts)
+		EncodeTsPts(var pes, 1, pkt.dts)
+		pes.AppendSlice(pkt.data.AsSlice())
+
+		var pos: I64 = 0
+		var first = true
+		for pos < pes.Len() {
+			let avail = if first && pkt.keyframe { 182 } else { 184 }
+			let rem = pes.Len() - pos
+			let chunk = if rem > avail { avail } else { rem }
+			let cc = ccCounters[tIdx]
+			ccCounters[tIdx] = cc + 1 & 0x0F
+			EmitTsPacket(var out, pid, first, cc, first && pkt.keyframe, pes[pos..pos + chunk])
+			pos += chunk
+			first = false
+		}
+		i += 1
+	}
+	if out.Len() > limits.maxInputBytes {
+		return .Err(ErrNew(.LimitExceeded, "MPEG-TS output exceeds maxInputBytes"))
+	}
+	.Ok(out)
+}

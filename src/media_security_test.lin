@@ -1,0 +1,239 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun ErrKindTag(k: MediaErrorKind) -> I64 {
+	match k {
+		.InvalidFormat => 0
+		.Truncated => 1
+		.UnsupportedFeature => 2
+		.LimitExceeded => 3
+		.InvalidArgument => 4
+		.CorruptStream => 5
+		.CodecBridgeError => 6
+		.Eof => 7
+	}
+}
+
+fun ExpectErrKind(t: ^testing.Test, res: ?MediaErrorKind, want: MediaErrorKind, label: String) {
+	match res {
+		.None => t.Assert(false, "${label}: expected error, got Ok")
+		.Some(got) => t.Assert(ErrKindTag(got) == ErrKindTag(want), "${label}: unexpected MediaErrorKind")
+	}
+}
+
+fun WrapNestedMp4Boxes(depth: I64) -> List[U8] {
+	var inner: List[U8] = []
+	var d: I64 = 0
+	for d < depth {
+		var boxBuf: List[U8] = []
+		PushU32BE(var boxBuf, 8 + inner.Len())
+		PushFourCC(var boxBuf, "moov")
+		boxBuf.AppendSlice(inner.AsSlice())
+		inner = boxBuf
+		d += 1
+	}
+	inner
+}
+
+@Test
+fun TestMp4BoxDepthAndOverflowDefenses(t: ^testing.Test) {
+	var limits = MediaLimits.Default()
+	limits.maxBoxDepth = 16
+
+	// Depth 16 passes depth guard (fails with no tracks = InvalidFormat, NOT LimitExceeded).
+	let d16 = WrapNestedMp4Boxes(16)
+	match Demuxer.OpenWithLimits(d16.AsSlice(), limits) {
+		.Ok(_) => t.Assert(false, "empty nested moov should report no tracks")
+		.Err(e) => ExpectErrKind(t, .Some(e.kind), .InvalidFormat, "depth 16 passes depth guard")
+	}
+
+	// Depth 17 MUST fail with LimitExceeded.
+	let d17 = WrapNestedMp4Boxes(17)
+	match Demuxer.OpenWithLimits(d17.AsSlice(), limits) {
+		.Ok(_) => t.Assert(false, "depth 17 must fail")
+		.Err(e) => ExpectErrKind(t, .Some(e.kind), .LimitExceeded, "depth 17 rejected")
+	}
+
+	// Box size = 4 (< 8 header) rejected.
+	let badSize: List[U8] = [0u8, 0u8, 0u8, 4u8, 0x66u8, 0x74u8, 0x79u8, 0x70u8]
+	match Demuxer.Open(badSize.AsSlice()) {
+		.Ok(_) => t.Assert(false, "size=4 must fail")
+		.Err(e) => ExpectErrKind(t, .Some(e.kind), .InvalidFormat, "mp4 size=4")
+	}
+
+	// largesize = 0x7FFFFFFFFFFFFFFF rejected.
+	var hugeLarge: List[U8] = []
+	PushU32BE(var hugeLarge, 1)
+	PushFourCC(var hugeLarge, "ftyp")
+	PushU64BE(var hugeLarge, 9223372036854775807)
+	match Demuxer.Open(hugeLarge.AsSlice()) {
+		.Ok(_) => t.Assert(false, "huge largesize must fail")
+		.Err(e) => ExpectErrKind(t, .Some(e.kind), .InvalidFormat, "mp4 huge largesize")
+	}
+
+	// DRM box `pssh` rejected with UnsupportedFeature.
+	var drm: List[U8] = []
+	PushU32BE(var drm, 12)
+	PushFourCC(var drm, "ftyp")
+	PushFourCC(var drm, "isom")
+	PushU32BE(var drm, 8)
+	PushFourCC(var drm, "pssh")
+	match Demuxer.Open(drm.AsSlice()) {
+		.Ok(_) => t.Assert(false, "pssh must fail")
+		.Err(e) => ExpectErrKind(t, .Some(e.kind), .UnsupportedFeature, "mp4 pssh drm")
+	}
+}
+
+@Test
+fun TestFrameWidthAndPacketClamps(t: ^testing.Test) {
+	var limits = MediaLimits.Default()
+	limits.maxFrameWidth = 64
+	limits.maxFrameHeight = 64
+	limits.maxFramePixels = 4096
+
+	match VideoFrame.NewRgba(64, 64, limits) {
+		.Ok(_) => {}
+		.Err(e) => t.Assert(false, "limit width should pass: ${e.ToString()}")
+	}
+	match VideoFrame.NewRgba(65, 64, limits) {
+		.Ok(_) => t.Assert(false, "limit+1 width must fail")
+		.Err(e) => ExpectErrKind(t, .Some(e.kind), .LimitExceeded, "width limit+1")
+	}
+
+	limits.maxPackets = 2
+	var mux = match Muxer.NewWithLimits(.Flv, limits) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	let tid = match mux.AddTrack(MediaTrack{ id: 1; kind: .Video; codecTag: "avc1" }) {
+		.Ok(id) => id
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	let payload: List[U8] = [0x17u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
+	match mux.WritePacket(MediaPacket{
+		trackId: tid
+		pts: 0
+		dts: 0
+		keyframe: true
+		data: payload
+	}) {
+		.Ok(_) => {}
+		.Err(e) => t.Assert(false, e.ToString())
+	}
+	match mux.WritePacket(MediaPacket{
+		trackId: tid
+		pts: 33
+		dts: 33
+		keyframe: false
+		data: payload
+	}) {
+		.Ok(_) => {}
+		.Err(e) => t.Assert(false, e.ToString())
+	}
+	match mux.WritePacket(MediaPacket{
+		trackId: tid
+		pts: 66
+		dts: 66
+		keyframe: false
+		data: payload
+	}) {
+		.Ok(_) => t.Assert(false, "maxPackets+1 must fail")
+		.Err(e) => ExpectErrKind(t, .Some(e.kind), .LimitExceeded, "packets limit+1")
+	}
+}
+
+@Test
+fun TestWebmFlvTsGifApngMalformedInputs(t: ^testing.Test) {
+	// WebM zero-byte VINT.
+	let badVint: List[U8] = [0x1Au8, 0x45u8, 0xDFu8, 0xA3u8, 0x00u8, 0x00u8]
+	match Demuxer.Open(badVint.AsSlice()) {
+		.Ok(_) => t.Assert(false, "zero VINT must fail")
+		.Err(e) => ExpectErrKind(t, .Some(e.kind), .CorruptStream, "webm zero vint")
+	}
+
+	// FLV truncated tag DataSize.
+	let badFlv: List[U8] = [
+		0x46u8, 0x4Cu8, 0x56u8, 0x01u8, 0x01u8, 0u8, 0u8, 0u8, 9u8, 0u8, 0u8, 0u8, 0u8, 9u8, 0xFFu8,
+		0xFFu8, 0xFFu8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8
+	]
+	match Demuxer.Open(badFlv.AsSlice()) {
+		.Ok(_) => t.Assert(false, "huge FLV DataSize must fail")
+		.Err(e) => ExpectErrKind(t, .Some(e.kind), .Truncated, "flv huge datasize")
+	}
+
+	// MPEG-TS bad adaptation_field_length = 250.
+	let badTs = AllocZeroBytes(188 * 3)
+	badTs[0] = 0x47u8
+	badTs[188] = 0x47u8
+	badTs[376] = 0x47u8
+	badTs[3] = 0x20u8 // adaptation field only
+	badTs[4] = 250u8
+	match Demuxer.Open(badTs.AsSlice()) {
+		.Ok(_) => t.Assert(false, "TS afLen=250 must fail")
+		.Err(e) => ExpectErrKind(t, .Some(e.kind), .CorruptStream, "ts afLen=250")
+	}
+
+	// GIF invalid LZW out-of-range code (code > nextCode).
+	let badGifLzw: List[U8] = [0xFFu8, 0xFFu8]
+	match GifLzwDecode(badGifLzw.AsSlice(), 8, 16) {
+		.Ok(_) => t.Assert(false, "bad LZW code must fail")
+		.Err(e) => ExpectErrKind(t, .Some(e.kind), .CorruptStream, "gif bad lzw")
+	}
+
+	// APNG CRC mismatch.
+	let limits = MediaLimits.Default()
+	var f0 = match VideoFrame.NewRgba(4, 4, limits) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	var apng = match EncodeFramesToApng([f0], 50, 0, limits) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Assert(false, e.ToString())
+			return
+		}
+	}
+	// Flip last byte of IHDR CRC.
+	apng[32] = apng[32] ^ 0xFFu8
+	match Demuxer.Open(apng.AsSlice()) {
+		.Ok(_) => t.Assert(false, "bad APNG CRC must fail")
+		.Err(e) => ExpectErrKind(t, .Some(e.kind), .CorruptStream, "apng crc mismatch")
+	}
+}
+
+@Test
+fun TestYuvAndFilterInvalidArguments(t: ^testing.Test) {
+	let y = AllocZeroBytes(16)
+	let u = AllocZeroBytes(4)
+	let v = AllocZeroBytes(4)
+	var dst = AllocZeroBytes(64)
+
+	// Odd width rejected.
+	match Yuv420pToRgbaInto(y.AsSlice(), u.AsSlice(), v.AsSlice(), 3, 4, 4, 2, 2, var dst, 16) {
+		.Ok(_) => t.Assert(false, "odd width must fail")
+		.Err(e) => ExpectErrKind(t, .Some(e.kind), .InvalidArgument, "yuv odd width")
+	}
+
+	// Short destination buffer rejected.
+	var shortDst = AllocZeroBytes(32)
+	match Yuv420pToRgbaInto(y.AsSlice(), u.AsSlice(), v.AsSlice(), 4, 4, 4, 2, 2, var shortDst, 16) {
+		.Ok(_) => t.Assert(false, "short dst must fail")
+		.Err(e) => ExpectErrKind(t, .Some(e.kind), .InvalidArgument, "yuv short dst")
+	}
+
+	// Stride smaller than width * 4 rejected.
+	match ResizeRgbaBilinearInto(dst.AsSlice(), 4, 4, 8, var dst, 2, 2, 8) {
+		.Ok(_) => t.Assert(false, "small srcStride must fail")
+		.Err(e) => ExpectErrKind(t, .Some(e.kind), .InvalidArgument, "resize small stride")
+	}
+}
