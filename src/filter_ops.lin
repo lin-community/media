@@ -154,45 +154,53 @@ pub fun OverlayRgbaInto(
 	if x0 >= x1 || y0 >= y1 {
 		return .Ok(.())
 	}
-	var dy = y0
-	for dy < y1 {
-		let sy = dy - y
-		let sRow = sy * srcStride
-		let dRow = dy * dstStride
-		var dx = x0
-		for dx < x1 {
-			let sx = dx - x
-			let so = sRow + sx * 4
-			let doff = dRow + dx * 4
-			let sa = src[so + 3] as I64
-			if sa == 255 {
-				dst[doff] = src[so]
-				dst[doff + 1] = src[so + 1]
-				dst[doff + 2] = src[so + 2]
-				dst[doff + 3] = 255u8
-			} else if sa > 0 {
-				let sr = src[so] as I64
-				let sg = src[so + 1] as I64
-				let sb = src[so + 2] as I64
-				let dr = dst[doff] as I64
-				let dg = dst[doff + 1] as I64
-				let db = dst[doff + 2] as I64
-				let da = dst[doff + 3] as I64
-				let invSa = 255 - sa
-				let outA = sa + Div255Fast(da * invSa)
-				if outA > 0 {
-					let pr = sr * sa + Div255Fast(dr * da * invSa)
-					let pg = sg * sa + Div255Fast(dg * da * invSa)
-					let pb = sb * sa + Div255Fast(db * da * invSa)
-					dst[doff] = ClampI64U8((pr + (outA >> 1)) / outA)
-					dst[doff + 1] = ClampI64U8((pg + (outA >> 1)) / outA)
-					dst[doff + 2] = ClampI64U8((pb + (outA >> 1)) / outA)
-					dst[doff + 3] = outA as U8
+	fixed (dst, src) {
+		// SAFETY: outer checks verified `needDst <= dst.Len()`, `needSrc <= src.Len()`,
+		// and `x0..x1`, `y0..y1` are clipped strictly inside both destination and source bounds.
+		unsafe {
+			let dp = dst.AsPtr()
+			let sp = src.AsPtr()
+			var dy = y0
+			for dy < y1 {
+				let sy = dy - y
+				let sRow = sp + sy * srcStride
+				let dRow = dp + dy * dstStride
+				var dx = x0
+				for dx < x1 {
+					let sx = dx - x
+					let so = sx * 4
+					let doff = dx * 4
+					let sa = sRow[so + 3] as I64
+					if sa == 255 {
+						dRow[doff] = sRow[so]
+						dRow[doff + 1] = sRow[so + 1]
+						dRow[doff + 2] = sRow[so + 2]
+						dRow[doff + 3] = 255u8
+					} else if sa > 0 {
+						let sr = sRow[so] as I64
+						let sg = sRow[so + 1] as I64
+						let sb = sRow[so + 2] as I64
+						let dr = dRow[doff] as I64
+						let dg = dRow[doff + 1] as I64
+						let db = dRow[doff + 2] as I64
+						let da = dRow[doff + 3] as I64
+						let invSa = 255 - sa
+						let outA = sa + Div255Fast(da * invSa)
+						if outA > 0 {
+							let pr = sr * sa + Div255Fast(dr * da * invSa)
+							let pg = sg * sa + Div255Fast(dg * da * invSa)
+							let pb = sb * sa + Div255Fast(db * da * invSa)
+							dRow[doff] = ClampI64U8((pr + (outA >> 1)) / outA)
+							dRow[doff + 1] = ClampI64U8((pg + (outA >> 1)) / outA)
+							dRow[doff + 2] = ClampI64U8((pb + (outA >> 1)) / outA)
+							dRow[doff + 3] = outA as U8
+						}
+					}
+					dx += 1
 				}
+				dy += 1
 			}
-			dx += 1
 		}
-		dy += 1
 	}
 	.Ok(.())
 }

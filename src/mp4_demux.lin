@@ -11,9 +11,10 @@ fun BuildMp4Packets(
 	if tb.sampleCount == 0 || tb.chunkOffsets.Len() == 0 {
 		return .Ok(.())
 	}
-	if outPackets.Len() + tb.sampleCount > limits.maxPackets {
+	if tb.sampleCount > limits.maxPackets - outPackets.Len() {
 		return .Err(ErrNew(.LimitExceeded, "total MP4 samples exceed maxPackets"))
 	}
+	outPackets.Reserve(tb.sampleCount)
 	var sttsIdx: I64 = 0
 	var sttsRem: I64 = if tb.sttsCounts.Len() > 0 {
 		tb.sttsCounts[0]

@@ -2,6 +2,8 @@
 @file:NoGC
 @file:When(BuildTarget.ARCH != .X86_64)
 
+import core.mem
+
 // BT.601 limited-range YUV -> RGB fixed-point coefficients (Q8, >> 8).
 // c = (Y - 16) * 298 (kept signed before adding chroma so Y < 16 matches float reference).
 // r = (c + 409 * (V - 128) + 128) >> 8
@@ -28,6 +30,18 @@ fun ClampU8Shift8(v: I64) -> U8 {
 @NoGC
 fun RgbToYFixed(r: I64, g: I64, b: I64) -> U8 {
 	(((16829 * r + 33039 * g + 6416 * b + 32768) >> 16) + 16) as U8
+}
+
+@NoGC
+fun PackRgbaPairLE(c0: I64, c1: I64, rOff: I64, gOff: I64, bOff: I64) -> U64 {
+	let r0 = ClampU8Shift8(c0 + rOff) as U64
+	let g0 = ClampU8Shift8(c0 + gOff) as U64
+	let b0 = ClampU8Shift8(c0 + bOff) as U64
+	let r1 = ClampU8Shift8(c1 + rOff) as U64
+	let g1 = ClampU8Shift8(c1 + gOff) as U64
+	let b1 = ClampU8Shift8(c1 + bOff) as U64
+	r0 | (g0 << 8u64) | (b0 << 16u64) | (0xFFu64 << 24u64) | (r1 << 32u64) | (g1 << 40u64) |
+		(b1 << 48u64) | (0xFFu64 << 56u64)
 }
 
 fun Yuv420pToRgbaKernel(
@@ -72,28 +86,11 @@ fun Yuv420pToRgbaKernel(
 					let o = cx << 3
 
 					let c00 = (y0Ptr[x] as I64 - 16) * 298
-					d0Ptr[o] = ClampU8Shift8(c00 + rOff)
-					d0Ptr[o + 1] = ClampU8Shift8(c00 + gOff)
-					d0Ptr[o + 2] = ClampU8Shift8(c00 + bOff)
-					d0Ptr[o + 3] = 255u8
-
 					let c01 = (y0Ptr[x + 1] as I64 - 16) * 298
-					d0Ptr[o + 4] = ClampU8Shift8(c01 + rOff)
-					d0Ptr[o + 5] = ClampU8Shift8(c01 + gOff)
-					d0Ptr[o + 6] = ClampU8Shift8(c01 + bOff)
-					d0Ptr[o + 7] = 255u8
-
 					let c10 = (y1Ptr[x] as I64 - 16) * 298
-					d1Ptr[o] = ClampU8Shift8(c10 + rOff)
-					d1Ptr[o + 1] = ClampU8Shift8(c10 + gOff)
-					d1Ptr[o + 2] = ClampU8Shift8(c10 + bOff)
-					d1Ptr[o + 3] = 255u8
-
 					let c11 = (y1Ptr[x + 1] as I64 - 16) * 298
-					d1Ptr[o + 4] = ClampU8Shift8(c11 + rOff)
-					d1Ptr[o + 5] = ClampU8Shift8(c11 + gOff)
-					d1Ptr[o + 6] = ClampU8Shift8(c11 + bOff)
-					d1Ptr[o + 7] = 255u8
+					mem.WriteUnaligned[U64]((d0Ptr + o) as *U64, PackRgbaPairLE(c00, c01, rOff, gOff, bOff))
+					mem.WriteUnaligned[U64]((d1Ptr + o) as *U64, PackRgbaPairLE(c10, c11, rOff, gOff, bOff))
 
 					cx += 1
 				}
@@ -180,19 +177,21 @@ fun RgbaToYuv420pKernel(
 					let p = cx << 3
 					let x = cx << 1
 
-					let r00 = s0Ptr[p] as I64
-					let g00 = s0Ptr[p + 1] as I64
-					let b00 = s0Ptr[p + 2] as I64
-					let r01 = s0Ptr[p + 4] as I64
-					let g01 = s0Ptr[p + 5] as I64
-					let b01 = s0Ptr[p + 6] as I64
+					let w0 = mem.ReadUnaligned[U64]((s0Ptr + p) as *U64)
+					let w1 = mem.ReadUnaligned[U64]((s1Ptr + p) as *U64)
+					let r00 = (w0 & 0xFFu64) as I64
+					let g00 = ((w0 >> 8u64) & 0xFFu64) as I64
+					let b00 = ((w0 >> 16u64) & 0xFFu64) as I64
+					let r01 = ((w0 >> 32u64) & 0xFFu64) as I64
+					let g01 = ((w0 >> 40u64) & 0xFFu64) as I64
+					let b01 = ((w0 >> 48u64) & 0xFFu64) as I64
 
-					let r10 = s1Ptr[p] as I64
-					let g10 = s1Ptr[p + 1] as I64
-					let b10 = s1Ptr[p + 2] as I64
-					let r11 = s1Ptr[p + 4] as I64
-					let g11 = s1Ptr[p + 5] as I64
-					let b11 = s1Ptr[p + 6] as I64
+					let r10 = (w1 & 0xFFu64) as I64
+					let g10 = ((w1 >> 8u64) & 0xFFu64) as I64
+					let b10 = ((w1 >> 16u64) & 0xFFu64) as I64
+					let r11 = ((w1 >> 32u64) & 0xFFu64) as I64
+					let g11 = ((w1 >> 40u64) & 0xFFu64) as I64
+					let b11 = ((w1 >> 48u64) & 0xFFu64) as I64
 
 					y0Ptr[x] = RgbToYFixed(r00, g00, b00)
 					y0Ptr[x + 1] = RgbToYFixed(r01, g01, b01)
@@ -267,28 +266,11 @@ fun Nv12ToRgbaKernel(
 					let bOff = 516 * u + 128
 
 					let c00 = (y0Ptr[x] as I64 - 16) * 298
-					d0Ptr[o] = ClampU8Shift8(c00 + rOff)
-					d0Ptr[o + 1] = ClampU8Shift8(c00 + gOff)
-					d0Ptr[o + 2] = ClampU8Shift8(c00 + bOff)
-					d0Ptr[o + 3] = 255u8
-
 					let c01 = (y0Ptr[x + 1] as I64 - 16) * 298
-					d0Ptr[o + 4] = ClampU8Shift8(c01 + rOff)
-					d0Ptr[o + 5] = ClampU8Shift8(c01 + gOff)
-					d0Ptr[o + 6] = ClampU8Shift8(c01 + bOff)
-					d0Ptr[o + 7] = 255u8
-
 					let c10 = (y1Ptr[x] as I64 - 16) * 298
-					d1Ptr[o] = ClampU8Shift8(c10 + rOff)
-					d1Ptr[o + 1] = ClampU8Shift8(c10 + gOff)
-					d1Ptr[o + 2] = ClampU8Shift8(c10 + bOff)
-					d1Ptr[o + 3] = 255u8
-
 					let c11 = (y1Ptr[x + 1] as I64 - 16) * 298
-					d1Ptr[o + 4] = ClampU8Shift8(c11 + rOff)
-					d1Ptr[o + 5] = ClampU8Shift8(c11 + gOff)
-					d1Ptr[o + 6] = ClampU8Shift8(c11 + bOff)
-					d1Ptr[o + 7] = 255u8
+					mem.WriteUnaligned[U64]((d0Ptr + o) as *U64, PackRgbaPairLE(c00, c01, rOff, gOff, bOff))
+					mem.WriteUnaligned[U64]((d1Ptr + o) as *U64, PackRgbaPairLE(c10, c11, rOff, gOff, bOff))
 
 					cx += 1
 				}
