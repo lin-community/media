@@ -37,7 +37,7 @@ fun ComputeMaxDiffAndPsnrStride(
 	rows: I64,
 	stride: I64,
 	label: String,
-	t: ^testing.Test
+	t: ^testing.Test,
 ) {
 	var maxDiff: I64 = 0
 	var sqErr: I64 = 0
@@ -163,7 +163,7 @@ fun TestOptDiffNonAlignedDimsAndPsnr(t: ^testing.Test) {
 			sU,
 			sV,
 			var gotRgba,
-			sDst
+			sDst,
 		) {
 			.Ok(_) => {}
 			.Err(e) => {
@@ -181,7 +181,7 @@ fun TestOptDiffNonAlignedDimsAndPsnr(t: ^testing.Test) {
 			sU,
 			sV,
 			var refRgba,
-			sDst
+			sDst,
 		)
 		ComputeMaxDiffAndPsnrStride(
 			gotRgba.AsSlice(),
@@ -190,7 +190,7 @@ fun TestOptDiffNonAlignedDimsAndPsnr(t: ^testing.Test) {
 			hClamped,
 			sDst,
 			"yuv2rgba idx=${idx} ${w}x${hClamped}",
-			t
+			t,
 		)
 
 		// 2. NV12 -> RGBA
@@ -211,7 +211,7 @@ fun TestOptDiffNonAlignedDimsAndPsnr(t: ^testing.Test) {
 			hClamped,
 			sDst,
 			"nv12rgba idx=${idx} ${w}x${hClamped}",
-			t
+			t,
 		)
 
 		// 3. RGBA -> YUV420p
@@ -236,7 +236,7 @@ fun TestOptDiffNonAlignedDimsAndPsnr(t: ^testing.Test) {
 			hClamped,
 			sY,
 			"rgba2yuv Y idx=${idx} ${w}x${hClamped}",
-			t
+			t,
 		)
 		ComputeMaxDiffAndPsnrStride(
 			gotU.AsSlice(),
@@ -245,7 +245,7 @@ fun TestOptDiffNonAlignedDimsAndPsnr(t: ^testing.Test) {
 			halfH,
 			sU,
 			"rgba2yuv U idx=${idx} ${w}x${hClamped}",
-			t
+			t,
 		)
 		ComputeMaxDiffAndPsnrStride(
 			gotV.AsSlice(),
@@ -254,7 +254,7 @@ fun TestOptDiffNonAlignedDimsAndPsnr(t: ^testing.Test) {
 			halfH,
 			sV,
 			"rgba2yuv V idx=${idx} ${w}x${hClamped}",
-			t
+			t,
 		)
 
 		// 4. ResizeRgbaBilinearInto (mix of downscale, upscale, and 1xN / Nx1 edges)
@@ -289,7 +289,7 @@ fun TestOptDiffNonAlignedDimsAndPsnr(t: ^testing.Test) {
 			dstH,
 			dstRsStride,
 			"resize idx=${idx} ${w}x${hClamped}->${dstW}x${dstH}",
-			t
+			t,
 		)
 		idx += 1
 	}
@@ -358,7 +358,7 @@ fun TestOptDiff1080pEdgeCases(t: ^testing.Test) {
 		halfW,
 		halfW,
 		var refRgba,
-		w * 4
+		w * 4,
 	)
 	ComputeMaxDiffAndPsnr(gotRgba.AsSlice(), refRgba.AsSlice(), "1080p yuv2rgba", t)
 

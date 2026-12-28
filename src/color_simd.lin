@@ -18,7 +18,7 @@ pub fun Yuv420pToRgbaInto(
 	strideU: I64,
 	strideV: I64,
 	var dst: List[U8],
-	dstStride: I64
+	dstStride: I64,
 ) -> Unit ! MediaError {
 	if width <= 0 || height <= 0 {
 		return .Err(ErrNew(.InvalidArgument, "Yuv420pToRgbaInto: dimensions must be positive"))
@@ -79,7 +79,7 @@ pub fun RgbaToYuv420pInto(
 	var dstV: List[U8],
 	strideY: I64,
 	strideU: I64,
-	strideV: I64
+	strideV: I64,
 ) -> Unit ! MediaError {
 	if width <= 0 || height <= 0 {
 		return .Err(ErrNew(.InvalidArgument, "RgbaToYuv420pInto: dimensions must be positive"))
@@ -133,7 +133,7 @@ pub fun Nv12ToRgbaInto(
 	strideY: I64,
 	strideUv: I64,
 	var dst: List[U8],
-	dstStride: I64
+	dstStride: I64,
 ) -> Unit ! MediaError {
 	if width <= 0 || height <= 0 {
 		return .Err(ErrNew(.InvalidArgument, "Nv12ToRgbaInto: dimensions must be positive"))

@@ -17,7 +17,7 @@ fun ScalarYuv420pToRgbaRef(
 	strideU: I64,
 	strideV: I64,
 	var dst: List[U8],
-	dstStride: I64
+	dstStride: I64,
 ) {
 	var y: I64 = 0
 	for y < height {
@@ -52,7 +52,7 @@ fun ScalarRgbaToYuv420pRef(
 	var dstV: List[U8],
 	strideY: I64,
 	strideU: I64,
-	strideV: I64
+	strideV: I64,
 ) {
 	var y: I64 = 0
 	for y < height {
@@ -102,7 +102,7 @@ fun ScalarNv12ToRgbaRef(
 	strideY: I64,
 	strideUv: I64,
 	var dst: List[U8],
-	dstStride: I64
+	dstStride: I64,
 ) {
 	var y: I64 = 0
 	for y < height {
@@ -134,7 +134,7 @@ fun ScalarResizeBilinearRef(
 	var dst: List[U8],
 	dstW: I64,
 	dstH: I64,
-	dstStride: I64
+	dstStride: I64,
 ) {
 	let scaleX = if dstW > 1 {
 		(srcW - 1) as F32 / (dstW - 1) as F32
@@ -326,7 +326,7 @@ fun TestConcurrentDemuxAndColorRace(t: ^testing.Test) {
 					16,
 					16,
 					var dst,
-					128
+					128,
 				) {
 					.Ok(_) => {}
 					.Err(_) => ok = false
@@ -417,7 +417,7 @@ fun TestSimdDifferential256Cases(t: ^testing.Test) {
 			sU,
 			sV,
 			var refRgba,
-			sDst
+			sDst,
 		)
 		AssertWithin1Lsb(t, gotRgba.AsSlice(), refRgba.AsSlice(), "yuv2rgba case ${caseIdx} w=${w}")
 

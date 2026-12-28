@@ -27,6 +27,7 @@ rev = "6de29c4e14087dd100a5890bad74c37620bd4688"
 pkg = "lin-community/gzip"
 version = "0.3.0"
 registry = "https://linlang-dev.github.io/packages"
+deps = ["bytes"]
 
 [[package]]
 name = "image"
@@ -36,6 +37,7 @@ rev = "ecf291e1d6f0274a24125d920b84ef4a0262ad16"
 pkg = "lin-community/image"
 version = "0.2.3"
 registry = "https://linlang-dev.github.io/packages"
+deps = ["gzip"]
 
 [[package]]
 name = "mp3"
@@ -45,3 +47,4 @@ rev = "75f457a16a4266bec89cea286ee823be3452e917"
 pkg = "lin-community/mp3"
 version = "0.1.3"
 registry = "https://linlang-dev.github.io/packages"
+deps = ["audio"]

@@ -23,7 +23,7 @@ fun Yuv420pToRgbaKernel(
 	strideU: I64,
 	strideV: I64,
 	var dst: List[U8],
-	dstStride: I64
+	dstStride: I64,
 ) {
 	if SimdUseAvx2() {
 		let v16 = simd.F32x8.Splat(16.0 as F32)
@@ -50,14 +50,14 @@ fun Yuv420pToRgbaKernel(
 						yPlane[yRow + x] as F32,
 						yPlane[yRow + x + 1] as F32,
 						yPlane[yRow + x + 2] as F32,
-						yPlane[yRow + x + 3] as F32
+						yPlane[yRow + x + 3] as F32,
 					),
 					simd.F32x4.New(
 						yPlane[yRow + x + 4] as F32,
 						yPlane[yRow + x + 5] as F32,
 						yPlane[yRow + x + 6] as F32,
-						yPlane[yRow + x + 7] as F32
-					)
+						yPlane[yRow + x + 7] as F32,
+					),
 				)
 				let hx = x >> 1
 				let u0 = uPlane[uRow + hx] as F32
@@ -155,7 +155,7 @@ fun Yuv420pToRgbaKernel(
 					yPlane[yRow + x] as F32,
 					yPlane[yRow + x + 1] as F32,
 					yPlane[yRow + x + 2] as F32,
-					yPlane[yRow + x + 3] as F32
+					yPlane[yRow + x + 3] as F32,
 				)
 				let uVec = simd.F32x4.New(u0, u0, u1, u1)
 				let vVec = simd.F32x4.New(vv0, vv0, vv1, vv1)
@@ -212,7 +212,7 @@ fun Yuv420pToRgbaScalar(
 	strideU: I64,
 	strideV: I64,
 	var dst: List[U8],
-	dstStride: I64
+	dstStride: I64,
 ) {
 	var y: I64 = 0
 	for y < height {
@@ -247,7 +247,7 @@ fun RgbaToYuv420pKernel(
 	var dstV: List[U8],
 	strideY: I64,
 	strideU: I64,
-	strideV: I64
+	strideV: I64,
 ) {
 	if SimdUseAvx2() {
 		let cYr = simd.F32x8.Splat(0.256788 as F32)
@@ -268,42 +268,42 @@ fun RgbaToYuv420pKernel(
 						srcRgba[o] as F32,
 						srcRgba[o + 4] as F32,
 						srcRgba[o + 8] as F32,
-						srcRgba[o + 12] as F32
+						srcRgba[o + 12] as F32,
 					),
 					simd.F32x4.New(
 						srcRgba[o + 16] as F32,
 						srcRgba[o + 20] as F32,
 						srcRgba[o + 24] as F32,
-						srcRgba[o + 28] as F32
-					)
+						srcRgba[o + 28] as F32,
+					),
 				)
 				let gV = simd.F32x8.FromHalves(
 					simd.F32x4.New(
 						srcRgba[o + 1] as F32,
 						srcRgba[o + 5] as F32,
 						srcRgba[o + 9] as F32,
-						srcRgba[o + 13] as F32
+						srcRgba[o + 13] as F32,
 					),
 					simd.F32x4.New(
 						srcRgba[o + 17] as F32,
 						srcRgba[o + 21] as F32,
 						srcRgba[o + 25] as F32,
-						srcRgba[o + 29] as F32
-					)
+						srcRgba[o + 29] as F32,
+					),
 				)
 				let bV = simd.F32x8.FromHalves(
 					simd.F32x4.New(
 						srcRgba[o + 2] as F32,
 						srcRgba[o + 6] as F32,
 						srcRgba[o + 10] as F32,
-						srcRgba[o + 14] as F32
+						srcRgba[o + 14] as F32,
 					),
 					simd.F32x4.New(
 						srcRgba[o + 18] as F32,
 						srcRgba[o + 22] as F32,
 						srcRgba[o + 26] as F32,
-						srcRgba[o + 30] as F32
-					)
+						srcRgba[o + 30] as F32,
+					),
 				)
 				let yV = rV.Fma(cYr, gV.Fma(cYg, bV.Fma(cYb, v16h))).Max(vZero).Min(v255)
 				dstY[yRow + x] = yV.lo.x0 as U8
@@ -355,7 +355,7 @@ fun RgbaToChromaSubsampled(
 	var dstU: List[U8],
 	var dstV: List[U8],
 	strideU: I64,
-	strideV: I64
+	strideV: I64,
 ) {
 	let halfH = height >> 1
 	let halfW = width >> 1
@@ -390,7 +390,7 @@ fun Nv12ToRgbaKernel(
 	strideY: I64,
 	strideUv: I64,
 	var dst: List[U8],
-	dstStride: I64
+	dstStride: I64,
 ) {
 	if SimdUseAvx2() {
 		let v16 = simd.F32x8.Splat(16.0 as F32)
@@ -415,14 +415,14 @@ fun Nv12ToRgbaKernel(
 						yPlane[yRow + x] as F32,
 						yPlane[yRow + x + 1] as F32,
 						yPlane[yRow + x + 2] as F32,
-						yPlane[yRow + x + 3] as F32
+						yPlane[yRow + x + 3] as F32,
 					),
 					simd.F32x4.New(
 						yPlane[yRow + x + 4] as F32,
 						yPlane[yRow + x + 5] as F32,
 						yPlane[yRow + x + 6] as F32,
-						yPlane[yRow + x + 7] as F32
-					)
+						yPlane[yRow + x + 7] as F32,
+					),
 				)
 				let u0 = uvPlane[uvRow + x] as F32
 				let vv0 = uvPlane[uvRow + x + 1] as F32

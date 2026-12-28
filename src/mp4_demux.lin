@@ -6,7 +6,7 @@ fun BuildMp4Packets(
 	dataLen: I64,
 	tb: Mp4TrackBuild,
 	limits: MediaLimits,
-	var outPackets: List[Mp4PacketRef]
+	var outPackets: List[Mp4PacketRef],
 ) -> Unit ! MediaError {
 	if tb.sampleCount == 0 || tb.chunkOffsets.Len() == 0 {
 		return .Ok(.())

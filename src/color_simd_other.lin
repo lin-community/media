@@ -40,7 +40,7 @@ fun Yuv420pToRgbaKernel(
 	strideU: I64,
 	strideV: I64,
 	var dst: List[U8],
-	dstStride: I64
+	dstStride: I64,
 ) {
 	fixed (yPlane, uPlane, vPlane, dst) {
 		// SAFETY: outer caller verified all plane bounds and strides for [0, height) x [0, width).
@@ -154,7 +154,7 @@ fun RgbaToYuv420pKernel(
 	var dstV: List[U8],
 	strideY: I64,
 	strideU: I64,
-	strideV: I64
+	strideV: I64,
 ) {
 	fixed (srcRgba, dstY, dstU, dstV) {
 		// SAFETY: outer caller verified all plane bounds and strides for [0, height) x [0, width).
@@ -237,7 +237,7 @@ fun Nv12ToRgbaKernel(
 	strideY: I64,
 	strideUv: I64,
 	var dst: List[U8],
-	dstStride: I64
+	dstStride: I64,
 ) {
 	fixed (yPlane, uvPlane, dst) {
 		// SAFETY: outer caller verified all plane bounds and strides for [0, height) x [0, width).

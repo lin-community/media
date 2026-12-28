@@ -13,7 +13,7 @@ pub fun ResizeRgbaBilinearInto(
 	var dst: List[U8],
 	dstW: I64,
 	dstH: I64,
-	dstStride: I64
+	dstStride: I64,
 ) -> Unit ! MediaError {
 	if srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0 {
 		return .Err(ErrNew(.InvalidArgument, "ResizeRgbaBilinearInto: dimensions must be positive"))
@@ -58,7 +58,7 @@ pub fun CropRgbaInto(
 	w: I64,
 	h: I64,
 	var dst: List[U8],
-	dstStride: I64
+	dstStride: I64,
 ) -> Unit ! MediaError {
 	if srcW <= 0 || srcH <= 0 || w <= 0 || h <= 0 {
 		return .Err(ErrNew(.InvalidArgument, "CropRgbaInto: dimensions must be positive"))
@@ -120,7 +120,7 @@ pub fun OverlayRgbaInto(
 	srcH: I64,
 	srcStride: I64,
 	x: I64,
-	y: I64
+	y: I64,
 ) -> Unit ! MediaError {
 	if dstW <= 0 || dstH <= 0 || srcW <= 0 || srcH <= 0 {
 		return .Err(ErrNew(.InvalidArgument, "OverlayRgbaInto: dimensions must be positive"))

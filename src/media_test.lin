@@ -520,14 +520,14 @@ fun TestMpegTsRoundTrip(t: ^testing.Test) {
 @Test
 fun TestGifAndApngRoundTripAndBridge(t: ^testing.Test) {
 	let limits = MediaLimits.Default()
-	var f0 = match VideoFrame.NewRgba(8, 8, limits) {
+	let f0 = match VideoFrame.NewRgba(8, 8, limits) {
 		.Ok(f) => f
 		.Err(e) => {
 			t.Assert(false, e.ToString())
 			return
 		}
 	}
-	var f1 = match VideoFrame.NewRgba(8, 8, limits) {
+	let f1 = match VideoFrame.NewRgba(8, 8, limits) {
 		.Ok(f) => f
 		.Err(e) => {
 			t.Assert(false, e.ToString())
@@ -648,7 +648,7 @@ fun TestGifAndApngRoundTripAndBridge(t: ^testing.Test) {
 				.CodecBridgeError => true
 				_ => false
 			},
-			"mp3 bridge err"
+			"mp3 bridge err",
 		)
 	}
 }
@@ -656,7 +656,7 @@ fun TestGifAndApngRoundTripAndBridge(t: ^testing.Test) {
 @Test
 fun TestCropAndOverlayAndVideoFrameToImage(t: ^testing.Test) {
 	let limits = MediaLimits.Default()
-	var src = AllocZeroBytes(4 * 4 * 4)
+	let src = AllocZeroBytes(4 * 4 * 4)
 	var i: I64 = 0
 	for i < 16 {
 		src[i * 4] = (i * 10) as U8
@@ -698,7 +698,7 @@ fun TestCropAndOverlayAndVideoFrameToImage(t: ^testing.Test) {
 	t.Assert(bg[idx + 2] > 90u8 && bg[idx + 2] < 110u8, "overlay blended blue")
 	t.Equal(bg[idx + 3], 255u8)
 
-	var vf = match VideoFrame.NewRgba(4, 4, limits) {
+	let vf = match VideoFrame.NewRgba(4, 4, limits) {
 		.Ok(f) => f
 		.Err(e) => {
 			t.Assert(false, e.ToString())

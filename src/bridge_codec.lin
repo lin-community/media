@@ -104,7 +104,7 @@ pub fun EncodeFramesToGif(
 	frames: List[VideoFrame],
 	delayMs: I64,
 	loopCount: I64,
-	limits: MediaLimits
+	limits: MediaLimits,
 ) -> List[U8] ! MediaError {
 	if frames.Len() == 0 {
 		return .Err(ErrNew(.InvalidArgument, "EncodeFramesToGif: at least one frame required"))
@@ -159,7 +159,7 @@ pub fun EncodeFramesToApng(
 	frames: List[VideoFrame],
 	delayMs: I64,
 	loopCount: I64,
-	limits: MediaLimits
+	limits: MediaLimits,
 ) -> List[U8] ! MediaError {
 	if frames.Len() == 0 {
 		return .Err(ErrNew(.InvalidArgument, "EncodeFramesToApng: at least one frame required"))

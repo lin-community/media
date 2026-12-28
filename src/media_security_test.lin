@@ -161,7 +161,7 @@ fun TestWebmFlvTsGifApngMalformedInputs(t: ^testing.Test) {
 	// FLV truncated tag DataSize.
 	let badFlv: List[U8] = [
 		0x46u8, 0x4Cu8, 0x56u8, 0x01u8, 0x01u8, 0u8, 0u8, 0u8, 9u8, 0u8, 0u8, 0u8, 0u8, 9u8, 0xFFu8,
-		0xFFu8, 0xFFu8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8
+		0xFFu8, 0xFFu8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
 	]
 	match Demuxer.Open(badFlv.AsSlice()) {
 		.Ok(_) => t.Assert(false, "huge FLV DataSize must fail")
@@ -189,14 +189,14 @@ fun TestWebmFlvTsGifApngMalformedInputs(t: ^testing.Test) {
 
 	// APNG CRC mismatch.
 	let limits = MediaLimits.Default()
-	var f0 = match VideoFrame.NewRgba(4, 4, limits) {
+	let f0 = match VideoFrame.NewRgba(4, 4, limits) {
 		.Ok(f) => f
 		.Err(e) => {
 			t.Assert(false, e.ToString())
 			return
 		}
 	}
-	var apng = match EncodeFramesToApng([f0], 50, 0, limits) {
+	let apng = match EncodeFramesToApng([f0], 50, 0, limits) {
 		.Ok(b) => b
 		.Err(e) => {
 			t.Assert(false, e.ToString())

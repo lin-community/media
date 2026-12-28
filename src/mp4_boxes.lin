@@ -267,7 +267,7 @@ fun ParseMp4Stts(
 	start: I64,
 	end: I64,
 	limits: MediaLimits,
-	var tb: Mp4TrackBuild
+	var tb: Mp4TrackBuild,
 ) -> Unit ! MediaError {
 	if end - start < 8 {
 		return .Err(ErrAt(.Truncated, "MP4 stts truncated", start))
@@ -294,7 +294,7 @@ fun ParseMp4Ctts(
 	start: I64,
 	end: I64,
 	limits: MediaLimits,
-	var tb: Mp4TrackBuild
+	var tb: Mp4TrackBuild,
 ) -> Unit ! MediaError {
 	if end - start < 8 {
 		return .Err(ErrAt(.Truncated, "MP4 ctts truncated", start))
@@ -326,7 +326,7 @@ fun ParseMp4Stsc(
 	start: I64,
 	end: I64,
 	limits: MediaLimits,
-	var tb: Mp4TrackBuild
+	var tb: Mp4TrackBuild,
 ) -> Unit ! MediaError {
 	if end - start < 8 {
 		return .Err(ErrAt(.Truncated, "MP4 stsc truncated", start))
@@ -353,7 +353,7 @@ fun ParseMp4Stsz(
 	start: I64,
 	end: I64,
 	limits: MediaLimits,
-	var tb: Mp4TrackBuild
+	var tb: Mp4TrackBuild,
 ) -> Unit ! MediaError {
 	if end - start < 12 {
 		return .Err(ErrAt(.Truncated, "MP4 stsz truncated", start))
@@ -384,7 +384,7 @@ fun ParseMp4Stco(
 	end: I64,
 	is64: Bool,
 	limits: MediaLimits,
-	var tb: Mp4TrackBuild
+	var tb: Mp4TrackBuild,
 ) -> Unit ! MediaError {
 	if end - start < 8 {
 		return .Err(ErrAt(.Truncated, "MP4 stco/co64 truncated", start))
@@ -419,7 +419,7 @@ fun ParseMp4Stss(
 	start: I64,
 	end: I64,
 	limits: MediaLimits,
-	var tb: Mp4TrackBuild
+	var tb: Mp4TrackBuild,
 ) -> Unit ! MediaError {
 	if end - start < 8 {
 		return .Err(ErrAt(.Truncated, "MP4 stss truncated", start))

@@ -34,13 +34,13 @@ fun BenchYuv420pToRgba1080p(b: ^testing.Bench) {
 		dstV: []
 	}
 	b.SetBytes(w * h * 4)
-	b.Iter(() => {
+	b.Iter { =>
 		var dst = st.dst
 		match Yuv420pToRgbaInto(yPlane.AsSlice(), uPlane.AsSlice(), vPlane.AsSlice(), w, h, w, w / 2, w / 2, var dst, w * 4) {
 			.Ok(_) => b.Keep(dst[0])
 			.Err(_) => b.Keep(0u8)
 		}
-	})
+	}
 }
 
 @Bench
@@ -60,7 +60,7 @@ fun BenchRgbaToYuv420p1080p(b: ^testing.Bench) {
 		dstV: AllocZeroBytes(w / 2 * (h / 2))
 	}
 	b.SetBytes(w * h * 4)
-	b.Iter(() => {
+	b.Iter { =>
 		var dstY = st.dstY
 		var dstU = st.dstU
 		var dstV = st.dstV
@@ -68,7 +68,7 @@ fun BenchRgbaToYuv420p1080p(b: ^testing.Bench) {
 			.Ok(_) => b.Keep(dstY[0])
 			.Err(_) => b.Keep(0u8)
 		}
-	})
+	}
 }
 
 @Bench
@@ -90,13 +90,13 @@ fun BenchResizeRgba1080pTo720p(b: ^testing.Bench) {
 		dstV: []
 	}
 	b.SetBytes(dw * dh * 4)
-	b.Iter(() => {
+	b.Iter { =>
 		var dst = st.dst
 		match ResizeRgbaBilinearInto(src.AsSlice(), sw, sh, sw * 4, var dst, dw, dh, dw * 4) {
 			.Ok(_) => b.Keep(dst[0])
 			.Err(_) => b.Keep(0u8)
 		}
-	})
+	}
 }
 
 @Bench
@@ -136,7 +136,7 @@ fun BenchMp4Demux1000Packets(b: ^testing.Bench) {
 		.Err(_) => return
 	}
 	b.SetBytes(mp4.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		match Demuxer.Open(mp4.AsSlice()) {
 			.Ok(dmx) => {
 				var d = dmx
@@ -154,5 +154,5 @@ fun BenchMp4Demux1000Packets(b: ^testing.Bench) {
 			}
 			.Err(_) => b.Keep(0)
 		}
-	})
+	}
 }

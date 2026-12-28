@@ -216,7 +216,7 @@ fun ParseApng(data: Slice[U8], limits: MediaLimits) -> ApngParseResult ! MediaEr
 			width: canvasW
 			height: canvasH
 			durationTicks: numPlays
-		}
+		},
 	]
 	.Ok(ApngParseResult{ tracks: tracks; packets: packets })
 }

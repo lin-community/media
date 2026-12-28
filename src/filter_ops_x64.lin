@@ -39,7 +39,7 @@ fun ResizeRgbaBilinearKernel(
 	var dst: List[U8],
 	dstW: I64,
 	dstH: I64,
-	dstStride: I64
+	dstStride: I64,
 ) {
 	let scaleX = if dstW > 1 {
 		(srcW - 1) as F32 / (dstW - 1) as F32
@@ -112,19 +112,19 @@ fun ResizeRgbaBilinearKernel(
 
 				let p00 = simd.F32x8.FromHalves(
 					simd.F32x4.New(src[o00a] as F32, src[o00a + 1] as F32, src[o00a + 2] as F32, src[o00a + 3] as F32),
-					simd.F32x4.New(src[o00b] as F32, src[o00b + 1] as F32, src[o00b + 2] as F32, src[o00b + 3] as F32)
+					simd.F32x4.New(src[o00b] as F32, src[o00b + 1] as F32, src[o00b + 2] as F32, src[o00b + 3] as F32),
 				)
 				let p10 = simd.F32x8.FromHalves(
 					simd.F32x4.New(src[o10a] as F32, src[o10a + 1] as F32, src[o10a + 2] as F32, src[o10a + 3] as F32),
-					simd.F32x4.New(src[o10b] as F32, src[o10b + 1] as F32, src[o10b + 2] as F32, src[o10b + 3] as F32)
+					simd.F32x4.New(src[o10b] as F32, src[o10b + 1] as F32, src[o10b + 2] as F32, src[o10b + 3] as F32),
 				)
 				let p01 = simd.F32x8.FromHalves(
 					simd.F32x4.New(src[o01a] as F32, src[o01a + 1] as F32, src[o01a + 2] as F32, src[o01a + 3] as F32),
-					simd.F32x4.New(src[o01b] as F32, src[o01b + 1] as F32, src[o01b + 2] as F32, src[o01b + 3] as F32)
+					simd.F32x4.New(src[o01b] as F32, src[o01b + 1] as F32, src[o01b + 2] as F32, src[o01b + 3] as F32),
 				)
 				let p11 = simd.F32x8.FromHalves(
 					simd.F32x4.New(src[o11a] as F32, src[o11a + 1] as F32, src[o11a + 2] as F32, src[o11a + 3] as F32),
-					simd.F32x4.New(src[o11b] as F32, src[o11b + 1] as F32, src[o11b + 2] as F32, src[o11b + 3] as F32)
+					simd.F32x4.New(src[o11b] as F32, src[o11b + 1] as F32, src[o11b + 2] as F32, src[o11b + 3] as F32),
 				)
 				let vFx = simd.F32x8.FromHalves(simd.F32x4.Splat(fxa), simd.F32x4.Splat(fxb))
 				let vIfx = vOne.Sub(vFx)

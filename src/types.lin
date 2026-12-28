@@ -343,7 +343,7 @@ def VideoFrame {
 					self.strideU,
 					self.strideV,
 					var rgba,
-					dstRow
+					dstRow,
 				) {
 					.Ok(_) => {}
 					.Err(e) => return .Err(e)

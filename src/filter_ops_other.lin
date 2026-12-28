@@ -34,7 +34,7 @@ fun ResizeRgbaBilinearKernel(
 	var dst: List[U8],
 	dstW: I64,
 	dstH: I64,
-	dstStride: I64
+	dstStride: I64,
 ) {
 	let maxX = srcW - 1
 	let maxY = srcH - 1
