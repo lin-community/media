@@ -177,21 +177,19 @@ fun RgbaToYuv420pKernel(
 					let p = cx << 3
 					let x = cx << 1
 
-					let w0 = mem.ReadUnaligned[U64]((s0Ptr + p) as *U64)
-					let w1 = mem.ReadUnaligned[U64]((s1Ptr + p) as *U64)
-					let r00 = (w0 & 0xFFu64) as I64
-					let g00 = ((w0 >> 8u64) & 0xFFu64) as I64
-					let b00 = ((w0 >> 16u64) & 0xFFu64) as I64
-					let r01 = ((w0 >> 32u64) & 0xFFu64) as I64
-					let g01 = ((w0 >> 40u64) & 0xFFu64) as I64
-					let b01 = ((w0 >> 48u64) & 0xFFu64) as I64
+					let r00 = s0Ptr[p] as I64
+					let g00 = s0Ptr[p + 1] as I64
+					let b00 = s0Ptr[p + 2] as I64
+					let r01 = s0Ptr[p + 4] as I64
+					let g01 = s0Ptr[p + 5] as I64
+					let b01 = s0Ptr[p + 6] as I64
 
-					let r10 = (w1 & 0xFFu64) as I64
-					let g10 = ((w1 >> 8u64) & 0xFFu64) as I64
-					let b10 = ((w1 >> 16u64) & 0xFFu64) as I64
-					let r11 = ((w1 >> 32u64) & 0xFFu64) as I64
-					let g11 = ((w1 >> 40u64) & 0xFFu64) as I64
-					let b11 = ((w1 >> 48u64) & 0xFFu64) as I64
+					let r10 = s1Ptr[p] as I64
+					let g10 = s1Ptr[p + 1] as I64
+					let b10 = s1Ptr[p + 2] as I64
+					let r11 = s1Ptr[p + 4] as I64
+					let g11 = s1Ptr[p + 5] as I64
+					let b11 = s1Ptr[p + 6] as I64
 
 					y0Ptr[x] = RgbToYFixed(r00, g00, b00)
 					y0Ptr[x + 1] = RgbToYFixed(r01, g01, b01)
