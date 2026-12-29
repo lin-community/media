@@ -77,6 +77,22 @@ pub fun AudioBufferToWavPacket(buf: audio.AudioBuffer, trackId: I32, pts: I64) -
 	}
 }
 
+/// Decodes a WAV-encoded `MediaPacket` payload back into an `audio.AudioBuffer`.
+pub fun AudioPacketToAudioBuffer(pkt: MediaPacket) -> audio.AudioBuffer ! MediaError {
+	match audio.DecodeWav(CloneList(pkt.data)) {
+		.Ok(buf) => .Ok(buf)
+		.Err(e) => .Err(ErrNew(.CodecBridgeError, e.ToString()))
+	}
+}
+
+/// Decodes an MP3-encoded `MediaPacket` payload into an `audio.AudioBuffer` via `mp3.DecodeMp3`.
+pub fun DecodeMp3Packet(pkt: MediaPacket) -> audio.AudioBuffer ! MediaError {
+	match mp3.DecodeMp3(pkt.data.AsSlice()) {
+		.Ok(buf) => .Ok(buf)
+		.Err(e) => .Err(ErrNew(.CodecBridgeError, e.ToString()))
+	}
+}
+
 /// Inspects an MP3 byte slice via `mp3.InspectMp3` and returns a populated `MediaTrack`.
 pub fun Mp3TrackFromBytes(trackId: I32, data: Slice[U8]) -> MediaTrack ! MediaError {
 	match mp3.InspectMp3(data) {

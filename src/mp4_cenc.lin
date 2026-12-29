@@ -1,0 +1,420 @@
+//! ISOBMFF Common Encryption (CENC, ISO/IEC 23001-7) box metadata parsers:
+//! `sinf`, `frma`, `schm`, `schi`, `tenc`, `pssh`, and `senc` (100% pure safe Lin, metadata only).
+
+const MAX_CENC_BOXES: I64 = 1024
+const MAX_SENC_SUBSAMPLES_PER_SAMPLE: I64 = 65535
+
+/// Parsed `schm` (Scheme Type Box) metadata.
+pub struct Mp4SchmBox {
+	pub schemeType: String
+	pub schemeVersion: U32
+	pub schemeUri: String
+}
+
+/// Parsed `tenc` (Track Encryption Box) metadata.
+pub struct Mp4TencBox {
+	pub version: U8
+	pub defaultCryptByteBlock: U8
+	pub defaultSkipByteBlock: U8
+	pub defaultIsProtected: U8
+	pub defaultPerSampleIvSize: U8
+	pub defaultKid: List[U8]
+	pub defaultConstantIv: List[U8]
+}
+
+/// Parsed `sinf` (Protection Scheme Information Box) bundling `frma`, `schm`, and `schi -> tenc`.
+pub struct Mp4SinfBox {
+	pub trackId: I32
+	pub sampleEntryType: String
+	pub originalFormat: String
+	pub scheme: ?Mp4SchmBox
+	pub tenc: ?Mp4TencBox
+}
+
+/// Parsed `pssh` (Protection System Specific Header Box, v0 and v1).
+pub struct Mp4PsshBox {
+	pub version: U8
+	pub systemId: List[U8]
+	pub keyIds: List[List[U8]]
+	pub initData: List[U8]
+}
+
+/// One clear/encrypted subsample byte range inside a `senc` sample entry.
+pub struct Mp4SencSubsample {
+	pub clearBytes: I64
+	pub encryptedBytes: I64
+}
+
+/// One sample encryption entry inside a `senc` box.
+pub struct Mp4SencSample {
+	pub iv: List[U8]
+	pub subsamples: List[Mp4SencSubsample]
+}
+
+/// Parsed `senc` (Sample Encryption Box) metadata for one track fragment.
+pub struct Mp4SencBox {
+	pub trackId: I32
+	pub hasSubsamples: Bool
+	pub samples: List[Mp4SencSample]
+}
+
+/// Aggregated CENC encryption metadata discovered in an MP4/fMP4 stream.
+pub struct Mp4CencInfo {
+	pub psshBoxes: List[Mp4PsshBox]
+	pub sinfBoxes: List[Mp4SinfBox]
+	pub sencBoxes: List[Mp4SencBox]
+}
+
+def Mp4CencInfo {
+	/// Returns an empty `Mp4CencInfo` container.
+	pub fun Empty() -> Mp4CencInfo {
+		Mp4CencInfo{ psshBoxes: []; sinfBoxes: []; sencBoxes: [] }
+	}
+
+	/// Returns `true` if any CENC box (`pssh`, `sinf`, or `senc`) was present.
+	pub fun IsEncrypted(self) -> Bool {
+		self.psshBoxes.Len() > 0 || self.sinfBoxes.Len() > 0 || self.sencBoxes.Len() > 0
+	}
+}
+
+/// Parses a `pssh` FullBox payload (bytes immediately following the 8/16-byte box header).
+pub fun ParseMp4PsshBox(payload: Slice[U8], limits: MediaLimits) -> Mp4PsshBox ! MediaError {
+	let n = payload.Len()
+	// Minimum v0 pssh payload: version+flags(4) + systemId(16) + dataSize(4) = 24 bytes.
+	if n < 24 {
+		return .Err(ErrNew(.Truncated, "MP4 pssh box payload shorter than 24 bytes"))
+	}
+	let version = payload[0]
+	if version > 1u8 {
+		return .Err(ErrNew(.UnsupportedFeature, "unsupported MP4 pssh version"))
+	}
+	let systemId = CloneBytes(payload[4..20])
+	var cur: I64 = 20
+	let keyIds: List[List[U8]] = []
+	if version == 1u8 {
+		if n - cur < 4 {
+			return .Err(ErrNew(.Truncated, "MP4 pssh v1 missing KID_count"))
+		}
+		let kidCount = ReadU32BE(payload, cur)
+		cur += 4
+		if kidCount > (n - cur) / 16 {
+			return .Err(ErrNew(.Truncated, "MP4 pssh v1 KID_count exceeds box payload"))
+		}
+		if kidCount * 16 > limits.maxMetadataBytes {
+			return .Err(ErrNew(.LimitExceeded, "MP4 pssh v1 KID list exceeds maxMetadataBytes"))
+		}
+		var ki: I64 = 0
+		for ki < kidCount {
+			keyIds.Push(CloneBytes(payload[cur..cur + 16]))
+			cur += 16
+			ki += 1
+		}
+	}
+	if n - cur < 4 {
+		return .Err(ErrNew(.Truncated, "MP4 pssh missing DataSize"))
+	}
+	let dataSize = ReadU32BE(payload, cur)
+	cur += 4
+	if dataSize > limits.maxMetadataBytes {
+		return .Err(ErrNew(.LimitExceeded, "MP4 pssh DataSize exceeds maxMetadataBytes"))
+	}
+	if dataSize > n - cur {
+		return .Err(ErrNew(.Truncated, "MP4 pssh DataSize exceeds remaining box payload"))
+	}
+	let initData = CloneBytes(payload[cur..cur + dataSize])
+	.Ok(Mp4PsshBox{
+		version: version
+		systemId: systemId
+		keyIds: keyIds
+		initData: initData
+	})
+}
+
+fun ParseMp4SchmPayload(payload: Slice[U8], limits: MediaLimits) -> Mp4SchmBox ! MediaError {
+	let n = payload.Len()
+	// version+flags(4) + scheme_type(4) + scheme_version(4) = 12 bytes.
+	if n < 12 {
+		return .Err(ErrNew(.Truncated, "MP4 schm box payload shorter than 12 bytes"))
+	}
+	let flags = ReadU24BE(payload, 1)
+	let schemeType = ReadFourCC(payload, 4)
+	let schemeVersion = ReadU32BE(payload, 8) as U32
+	var schemeUri = ""
+	if (flags & 1) != 0 && n > 12 {
+		let uriLen = n - 12
+		if uriLen > limits.maxMetadataBytes {
+			return .Err(ErrNew(.LimitExceeded, "MP4 schm URI exceeds maxMetadataBytes"))
+		}
+		var end = n
+		if end > 12 && payload[end - 1] == 0u8 {
+			end -= 1
+		}
+		schemeUri = String.FromBytes(payload[12..end])
+	}
+	.Ok(Mp4SchmBox{
+		schemeType: schemeType
+		schemeVersion: schemeVersion
+		schemeUri: schemeUri
+	})
+}
+
+fun ParseMp4TencPayload(payload: Slice[U8]) -> Mp4TencBox ! MediaError {
+	let n = payload.Len()
+	// version+flags(4) + reserved(1) + pattern/reserved(1) + isProtected(1) + ivSize(1) + KID(16) = 24 bytes.
+	if n < 24 {
+		return .Err(ErrNew(.Truncated, "MP4 tenc box payload shorter than 24 bytes"))
+	}
+	let version = payload[0]
+	if version > 1u8 {
+		return .Err(ErrNew(.UnsupportedFeature, "unsupported MP4 tenc version"))
+	}
+	var cryptBlocks: U8 = 0u8
+	var skipBlocks: U8 = 0u8
+	if version >= 1u8 {
+		let pat = payload[5]
+		cryptBlocks = (pat >> 4u8) & 0x0Fu8
+		skipBlocks = pat & 0x0Fu8
+	}
+	let isProtected = payload[6]
+	if isProtected > 1u8 {
+		return .Err(ErrNew(.InvalidFormat, "MP4 tenc default_isProtected must be 0 or 1"))
+	}
+	let ivSize = payload[7]
+	if ivSize != 0u8 && ivSize != 8u8 && ivSize != 16u8 {
+		return .Err(ErrNew(.InvalidFormat, "MP4 tenc default_Per_Sample_IV_Size must be 0, 8, or 16"))
+	}
+	let defaultKid = CloneBytes(payload[8..24])
+	var constantIv: List[U8] = []
+	if isProtected == 1u8 && ivSize == 0u8 {
+		if n - 24 < 1 {
+			return .Err(ErrNew(.Truncated, "MP4 tenc missing default_constant_IV_size"))
+		}
+		let cLen = payload[24] as I64
+		if cLen != 8 && cLen != 16 {
+			return .Err(ErrNew(.InvalidFormat, "MP4 tenc default_constant_IV_size must be 8 or 16"))
+		}
+		if n - 25 < cLen {
+			return .Err(ErrNew(.Truncated, "MP4 tenc default_constant_IV truncated"))
+		}
+		constantIv = CloneBytes(payload[25..25 + cLen])
+	}
+	.Ok(Mp4TencBox{
+		version: version
+		defaultCryptByteBlock: cryptBlocks
+		defaultSkipByteBlock: skipBlocks
+		defaultIsProtected: isProtected
+		defaultPerSampleIvSize: ivSize
+		defaultKid: defaultKid
+		defaultConstantIv: constantIv
+	})
+}
+
+/// Parses a `sinf` box payload (`frma`, `schm`, and `schi -> tenc`).
+pub fun ParseMp4SinfBox(
+	payload: Slice[U8],
+	trackId: I32,
+	sampleEntryType: String,
+	limits: MediaLimits,
+) -> Mp4SinfBox ! MediaError {
+	let n = payload.Len()
+	if n < 8 {
+		return .Err(ErrNew(.Truncated, "MP4 sinf box payload shorter than 8 bytes"))
+	}
+	var originalFormat = ""
+	var scheme: ?Mp4SchmBox = .None
+	var tenc: ?Mp4TencBox = .None
+	var off: I64 = 0
+	for off < n {
+		let hdr = match ReadMp4BoxHeader(payload, off, n) {
+			.Ok(h) => h
+			.Err(e) => return .Err(e)
+		}
+		let pStart = hdr.0
+		let bEnd = hdr.1
+		if MatchFourCC(payload, off + 4, 0x66u8, 0x72u8, 0x6Du8, 0x61u8) {
+			// frma: 4-byte original data_format
+			if bEnd - pStart < 4 {
+				return .Err(ErrAt(.Truncated, "MP4 frma box truncated", off))
+			}
+			originalFormat = ReadFourCC(payload, pStart)
+		} else if MatchFourCC(payload, off + 4, 0x73u8, 0x63u8, 0x68u8, 0x6Du8) {
+			// schm
+			let s = match ParseMp4SchmPayload(payload[pStart..bEnd], limits) {
+				.Ok(v) => v
+				.Err(e) => return .Err(e)
+			}
+			scheme = .Some(s)
+		} else if MatchFourCC(payload, off + 4, 0x73u8, 0x63u8, 0x68u8, 0x69u8) {
+			// schi container holding tenc
+			var sOff = pStart
+			for sOff < bEnd {
+				let sh = match ReadMp4BoxHeader(payload, sOff, bEnd) {
+					.Ok(h) => h
+					.Err(e) => return .Err(e)
+				}
+				if MatchFourCC(payload, sOff + 4, 0x74u8, 0x65u8, 0x6Eu8, 0x63u8) {
+					let t = match ParseMp4TencPayload(payload[sh.0..sh.1]) {
+						.Ok(v) => v
+						.Err(e) => return .Err(e)
+					}
+					tenc = .Some(t)
+				}
+				sOff = sh.1
+			}
+		}
+		off = bEnd
+	}
+	if originalFormat.Len() == 0 {
+		return .Err(ErrNew(.InvalidFormat, "MP4 sinf missing required frma box"))
+	}
+	.Ok(Mp4SinfBox{
+		trackId: trackId
+		sampleEntryType: sampleEntryType
+		originalFormat: originalFormat
+		scheme: scheme
+		tenc: tenc
+	})
+}
+
+/// Parses a `senc` FullBox payload using `defaultIvSize` (`0`, `8`, or `16` bytes from `tenc`).
+pub fun ParseMp4SencBox(
+	payload: Slice[U8],
+	trackId: I32,
+	defaultIvSize: I64,
+	limits: MediaLimits,
+) -> Mp4SencBox ! MediaError {
+	if defaultIvSize != 0 && defaultIvSize != 8 && defaultIvSize != 16 {
+		return .Err(ErrNew(.InvalidArgument, "MP4 senc defaultIvSize must be 0, 8, or 16"))
+	}
+	let n = payload.Len()
+	// version+flags(4) + sample_count(4) = 8 bytes.
+	if n < 8 {
+		return .Err(ErrNew(.Truncated, "MP4 senc box payload shorter than 8 bytes"))
+	}
+	let flags = ReadU24BE(payload, 1)
+	let hasSubsamples = (flags & 0x02) != 0
+	let sampleCount = ReadU32BE(payload, 4)
+	if sampleCount > limits.maxPackets {
+		return .Err(ErrNew(.LimitExceeded, "MP4 senc sample_count exceeds maxPackets"))
+	}
+	let minPerSample = defaultIvSize + (if hasSubsamples { 2 } else { 0 })
+	if minPerSample > 0 && sampleCount > (n - 8) / minPerSample {
+		return .Err(ErrNew(.Truncated, "MP4 senc sample_count exceeds box payload"))
+	}
+	var cur: I64 = 8
+	let samples: List[Mp4SencSample] = List[Mp4SencSample].WithCapacity(sampleCount)
+	var i: I64 = 0
+	for i < sampleCount {
+		if n - cur < defaultIvSize {
+			return .Err(ErrAt(.Truncated, "MP4 senc sample IV truncated", cur))
+		}
+		let iv: List[U8] = if defaultIvSize > 0 {
+			CloneBytes(payload[cur..cur + defaultIvSize])
+		} else {
+			[]
+		}
+		cur += defaultIvSize
+		let subsamples: List[Mp4SencSubsample] = []
+		if hasSubsamples {
+			if n - cur < 2 {
+				return .Err(ErrAt(.Truncated, "MP4 senc subsample_count truncated", cur))
+			}
+			let subCount = ReadU16BE(payload, cur)
+			cur += 2
+			if subCount > MAX_SENC_SUBSAMPLES_PER_SAMPLE {
+				return .Err(ErrAt(.LimitExceeded, "MP4 senc subsample_count exceeds limit", cur))
+			}
+			if subCount > (n - cur) / 6 {
+				return .Err(ErrAt(.Truncated, "MP4 senc subsamples exceed box payload", cur))
+			}
+			var si: I64 = 0
+			for si < subCount {
+				let clearB = ReadU16BE(payload, cur)
+				let encB = ReadU32BE(payload, cur + 2)
+				subsamples.Push(Mp4SencSubsample{ clearBytes: clearB; encryptedBytes: encB })
+				cur += 6
+				si += 1
+			}
+		}
+		samples.Push(Mp4SencSample{ iv: iv; subsamples: subsamples })
+		i += 1
+	}
+	.Ok(Mp4SencBox{ trackId: trackId; hasSubsamples: hasSubsamples; samples: samples })
+}
+
+/// Scans an MP4 `stsd` sample entry (`encv` / `enca` / etc.) for child `sinf` boxes.
+fun ParseMp4StsdSinfChildren(
+	data: Slice[U8],
+	entryOff: I64,
+	entryEnd: I64,
+	kind: MediaTrackKind,
+	trackId: I32,
+	sampleEntryType: String,
+	limits: MediaLimits,
+	var cenc: Mp4CencInfo,
+) -> Bool ! MediaError {
+	let fixedBodyLen: I64 = match kind {
+		.Video => 78
+		.Audio => 28
+		_ => 8
+	}
+	// SampleEntry starts with 8-byte box header + fixedBodyLen.
+	if entryEnd - entryOff <= 8 + fixedBodyLen {
+		return .Ok(false)
+	}
+	var found = false
+	var off = entryOff + 8 + fixedBodyLen
+	for off < entryEnd {
+		if entryEnd - off < 8 {
+			break
+		}
+		let hdr = match ReadMp4BoxHeader(data, off, entryEnd) {
+			.Ok(h) => h
+			.Err(e) => return .Err(e)
+		}
+		if MatchFourCC(data, off + 4, 0x73u8, 0x69u8, 0x6Eu8, 0x66u8) {
+			if cenc.sinfBoxes.Len() >= MAX_CENC_BOXES {
+				return .Err(ErrAt(.LimitExceeded, "MP4 sinf box count exceeds limit", off))
+			}
+			let sinf = match ParseMp4SinfBox(data[hdr.0..hdr.1], trackId, sampleEntryType, limits) {
+				.Ok(v) => v
+				.Err(e) => return .Err(e)
+			}
+			cenc.sinfBoxes.Push(sinf)
+			found = true
+		}
+		off = hdr.1
+	}
+	.Ok(found)
+}
+
+fun LookupTrackDefaultIvSize(cenc: Mp4CencInfo, trackId: I32) -> I64 {
+	var i: I64 = 0
+	for i < cenc.sinfBoxes.Len() {
+		let s = cenc.sinfBoxes[i]
+		if s.trackId == trackId {
+			match s.tenc {
+				.Some(t) => return t.defaultPerSampleIvSize as I64
+				.None => {}
+			}
+		}
+		i += 1
+	}
+	8
+}
+
+/// Parses all CENC metadata (`pssh`, `sinf`/`frma`/`schm`/`schi`/`tenc`, and `senc`) from an MP4/fMP4 buffer.
+pub fun ParseMp4CencMetadata(data: Slice[U8], limits: MediaLimits) -> Mp4CencInfo ! MediaError {
+	match limits.Validate() {
+		.Ok(_) => {}
+		.Err(e) => return .Err(e)
+	}
+	if data.Len() > limits.maxInputBytes {
+		return .Err(ErrNew(.LimitExceeded, "input size exceeds maxInputBytes"))
+	}
+	let res = match ParseMp4Internal(data, limits, true) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	.Ok(res.cenc)
+}

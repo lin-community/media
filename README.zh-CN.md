@@ -5,7 +5,7 @@
 ## 特性
 
 - **6 大容器解复用与复用往返**：
-  - **MP4 / ISOBMFF**（`ftyp`、`moov`、`trak`、`mdia`、`minf`、`stbl`、`co64`、`stss`、`ctts`、`mdat`）
+  - **MP4 / fMP4 / ISOBMFF**（`ftyp`、`moov`、`trak`、`mdia`、`minf`、`stbl`、`co64`、`stss`、B 帧 `ctts` v0/v1 与负/溢出 CTS 炸弹拦截、`mdat`，分片流媒体 `mvex`/`trex` + `moof`/`mfhd`/`traf`/`tfhd`/`tfdt`/`trun` 读写往返 `MuxFmp4`/`MuxFmp4InitSegment`/`MuxFmp4MediaSegment`，以及 CENC `sinf`/`frma`/`schm`/`schi`/`tenc`/`pssh`/`senc` 元数据解析 `Demuxer.OpenEncrypted`/`ParseMp4CencMetadata`）
   - **WebM / Matroska (EBML)**（VINT `1..=8`、`Segment`、`Tracks`、`Cluster`、`SimpleBlock`）
   - **FLV**（Audio / Video / ScriptData Tag、32 位扩展时间戳、AVC CTS）
   - **MPEG-TS**（188 字节 `0x47` 同步锁、PAT/PMT/PES、连续性计数）
@@ -14,7 +14,7 @@
 - **BT.601 limited-range 色彩转换与像素滤镜**（按 `@file:When(BuildTarget.ARCH == .X86_64 / != .X86_64)` 拆文件隔离，避免 ARM64 栈压劣化）：
   - `Yuv420pToRgbaInto`、`RgbaToYuv420pInto`、`Nv12ToRgbaInto`
   - `ResizeRgbaBilinearInto`、`CropRgbaInto`、`OverlayRgbaInto`
-- **生态编解码桥（`bridge_codec.lin`）**：无缝对接 `image`、`audio`、`mp3`（`EncodeFramePng`、`EncodeFrameJpeg`、`DecodeImageToFrame`、`AudioBufferToWavPacket`、`Mp3TrackFromBytes`、`EncodeFramesToGif`、`EncodeFramesToApng`）。
+- **生态编解码桥（`bridge_codec.lin`）**：无缝对接 `image`、`audio`、`mp3`（`EncodeFramePng`、`EncodeFrameJpeg`、`DecodeImageToFrame`、`AudioBufferToWavPacket`、`AudioPacketToAudioBuffer`、`Mp3TrackFromBytes`、`DecodeMp3Packet`、`EncodeFramesToGif`、`EncodeFramesToApng`）。
 - **分配前安全预算（`MediaLimits`）**：防溢出维度/步长校验、显式栈嵌套深度上限、VINT 宽度校验、MPEG-TS 适配字段校验与 LZW 字典越界防御。
 
 ## 安装
@@ -75,7 +75,7 @@ fun RoundTrip() -> Unit ! media.MediaError {
 ## 已知限制（Known Limitations）
 
 - 不包含 H.264 / H.265 / VP8 / VP9 / AV1 软件编解码器；如需转码请搭配 `ffmpeg`。
-- 不支持 CENC / Widevine / FairPlay DRM 解密（遇之返回 `MediaErrorKind.UnsupportedFeature`）。
+- 支持通过 `Demuxer.OpenEncrypted` 与 `ParseMp4CencMetadata` 解析 CENC/DRM 盒元数据（`sinf`/`frma`/`schm`/`schi`/`tenc`/`pssh`/`senc`），不包含 DRM 密钥解密实现（默认明文 `Demuxer.Open` 遇 DRM 流仍返回 `MediaErrorKind.UnsupportedFeature`）。
 - 色彩空间转换默认固定 BT.601 limited-range（`RGBA8888`，straight alpha）。
 - `x86_64` 使用 `AVX2`（`F32x8`/`U8x32`）/ `SSE4.2` / 标量三档分派；非 `x86_64` 目标（`aarch64`、`wasm32` 等）使用定点 2×2 色度共享整数色彩内核、`32.32` + 10-bit `I64` SWAR 双线性缩放与 `U8x16` SIMD 行拷贝。
 

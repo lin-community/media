@@ -76,16 +76,23 @@ fun BuildMp4Packets(
 			}
 			kf = stssIdx < tb.syncSamples.Len() && tb.syncSamples[stssIdx] == sampleNo
 		}
+		let pts = match CheckedPtsFromDtsCts(curDts, ctsOff, chunkCurOff) {
+			.Ok(p) => p
+			.Err(e) => return .Err(e)
+		}
 		outPackets.Push(Mp4PacketRef{
 			trackId: tb.id
 			dataOff: chunkCurOff
 			dataLen: sz
-			pts: curDts + ctsOff
+			pts: pts
 			dts: curDts
 			duration: dur
 			keyframe: kf
 		})
-		curDts += dur
+		curDts = match CheckedAddDts(curDts, dur, chunkCurOff) {
+			.Ok(nextDts) => nextDts
+			.Err(e) => return .Err(e)
+		}
 		chunkCurOff += sz
 		sampleInChunk += 1
 
@@ -134,7 +141,35 @@ fun FinalizeMp4Track(tb: Mp4TrackBuild, var tracks: List[MediaTrack], limits: Me
 	.Ok(.())
 }
 
+fun LookupTrackDts(trackIds: List[I32], trackDts: List[I64], trackId: I32) -> I64 {
+	var i: I64 = 0
+	for i < trackIds.Len() {
+		if trackIds[i] == trackId {
+			return trackDts[i]
+		}
+		i += 1
+	}
+	0
+}
+
+fun StoreTrackDts(var trackIds: List[I32], var trackDts: List[I64], trackId: I32, dts: I64) {
+	var i: I64 = 0
+	for i < trackIds.Len() {
+		if trackIds[i] == trackId {
+			trackDts[i] = dts
+			return
+		}
+		i += 1
+	}
+	trackIds.Push(trackId)
+	trackDts.Push(dts)
+}
+
 fun ParseMp4(data: Slice[U8], limits: MediaLimits) -> Mp4ParseResult ! MediaError {
+	ParseMp4Internal(data, limits, false)
+}
+
+fun ParseMp4Internal(data: Slice[U8], limits: MediaLimits, allowEncrypted: Bool) -> Mp4ParseResult ! MediaError {
 	let n = data.Len()
 	if n < 8 {
 		return .Err(ErrNew(.Truncated, "MP4 input shorter than 8 bytes"))
@@ -142,8 +177,22 @@ fun ParseMp4(data: Slice[U8], limits: MediaLimits) -> Mp4ParseResult ! MediaErro
 	let stack: List[Mp4BoxFrame] = []
 	var tracks: List[MediaTrack] = []
 	var packets: List[Mp4PacketRef] = []
+	let trexList: List[Mp4TrexDefaults] = []
+	let fragSeqs: List[I64] = []
+	var cenc = Mp4CencInfo.Empty()
+	var trackDtsIds: List[I32] = []
+	var trackDtsVals: List[I64] = []
+
 	var curTrack = NewMp4TrackBuild()
 	var inTrak = false
+	var inMvex = false
+	var inMoof = false
+	var inTraf = false
+	var moofStartOff: I64 = 0
+	var curTfhd = DefaultTfhd()
+	var hasTfhd = false
+	var curTrafDts: I64 = 0
+	var curTrafDataOff: I64 = -1
 	var off: I64 = 0
 
 	for true {
@@ -155,7 +204,7 @@ fun ParseMp4(data: Slice[U8], limits: MediaLimits) -> Mp4ParseResult ! MediaErro
 			match stack.Pop() {
 				.None => break
 				.Some(frame) => {
-					if frame.isTrak && inTrak {
+					if frame.kind == MP4_FRAME_TRAK && inTrak {
 						match FinalizeMp4Track(curTrack, var tracks, limits) {
 							.Ok(_) => {}
 							.Err(e) => return .Err(e)
@@ -165,6 +214,17 @@ fun ParseMp4(data: Slice[U8], limits: MediaLimits) -> Mp4ParseResult ! MediaErro
 							.Err(e) => return .Err(e)
 						}
 						inTrak = false
+					} else if frame.kind == MP4_FRAME_MVEX {
+						inMvex = false
+					} else if frame.kind == MP4_FRAME_TRAF {
+						if hasTfhd {
+							StoreTrackDts(var trackDtsIds, var trackDtsVals, curTfhd.trackId, curTrafDts)
+						}
+						inTraf = false
+						hasTfhd = false
+						curTrafDataOff = -1
+					} else if frame.kind == MP4_FRAME_MOOF {
+						inMoof = false
 					}
 					off = frame.endOff
 					continue
@@ -186,20 +246,83 @@ fun ParseMp4(data: Slice[U8], limits: MediaLimits) -> Mp4ParseResult ! MediaErro
 			if stack.Len() + 1 > limits.maxBoxDepth {
 				return .Err(ErrAt(.LimitExceeded, "MP4 box nesting depth exceeds maxBoxDepth", off))
 			}
-			let isTrak = t0 == 0x74u8 && t1 == 0x72u8 && t2 == 0x61u8 && t3 == 0x6Bu8
-			if isTrak {
+			var kind = MP4_FRAME_OTHER
+			if t0 == 0x74u8 && t1 == 0x72u8 && t2 == 0x61u8 && t3 == 0x6Bu8 {
+				kind = MP4_FRAME_TRAK
 				curTrack = NewMp4TrackBuild()
 				inTrak = true
+			} else if t0 == 0x6Du8 && t1 == 0x76u8 && t2 == 0x65u8 && t3 == 0x78u8 {
+				kind = MP4_FRAME_MVEX
+				inMvex = true
+			} else if t0 == 0x6Du8 && t1 == 0x6Fu8 && t2 == 0x6Fu8 && t3 == 0x66u8 {
+				kind = MP4_FRAME_MOOF
+				inMoof = true
+				moofStartOff = off
+			} else if t0 == 0x74u8 && t1 == 0x72u8 && t2 == 0x61u8 && t3 == 0x66u8 {
+				kind = MP4_FRAME_TRAF
+				inTraf = true
+				curTfhd = DefaultTfhd()
+				hasTfhd = false
+				curTrafDts = 0
+				curTrafDataOff = -1
 			}
-			stack.Push(Mp4BoxFrame{ endOff: boxEnd; isTrak: isTrak })
+			stack.Push(Mp4BoxFrame{ startOff: off; endOff: boxEnd; kind: kind })
 			off = payloadStart
 			continue
 		}
 
-		// Check DRM boxes (`pssh`/`sinf`/`encv`/`enca`) -> UnsupportedFeature.
-		if MatchFourCC(data, off + 4, 0x70u8, 0x73u8, 0x73u8, 0x68u8) ||
-				MatchFourCC(data, off + 4, 0x73u8, 0x69u8, 0x6Eu8, 0x66u8) {
-			return .Err(ErrAt(.UnsupportedFeature, "MP4 DRM/CENC encryption is not supported", off))
+		// CENC DRM boxes (`pssh` / `sinf` / `senc`): reject in clear Demuxer.Open, parse in OpenEncrypted / ParseMp4CencMetadata.
+		if MatchFourCC(data, off + 4, 0x70u8, 0x73u8, 0x73u8, 0x68u8) {
+			if !allowEncrypted {
+				return .Err(ErrAt(.UnsupportedFeature, "MP4 DRM/CENC encryption is not supported", off))
+			}
+			if cenc.psshBoxes.Len() >= MAX_CENC_BOXES {
+				return .Err(ErrAt(.LimitExceeded, "MP4 pssh box count exceeds limit", off))
+			}
+			let pssh = match ParseMp4PsshBox(data[payloadStart..boxEnd], limits) {
+				.Ok(v) => v
+				.Err(e) => return .Err(e)
+			}
+			cenc.psshBoxes.Push(pssh)
+			off = boxEnd
+			continue
+		}
+		if MatchFourCC(data, off + 4, 0x73u8, 0x69u8, 0x6Eu8, 0x66u8) {
+			if !allowEncrypted {
+				return .Err(ErrAt(.UnsupportedFeature, "MP4 DRM/CENC encryption is not supported", off))
+			}
+			if cenc.sinfBoxes.Len() >= MAX_CENC_BOXES {
+				return .Err(ErrAt(.LimitExceeded, "MP4 sinf box count exceeds limit", off))
+			}
+			let tid: I32 = if inTrak { curTrack.id } else { 0 }
+			let sinf = match ParseMp4SinfBox(data[payloadStart..boxEnd], tid, "sinf", limits) {
+				.Ok(v) => v
+				.Err(e) => return .Err(e)
+			}
+			cenc.sinfBoxes.Push(sinf)
+			off = boxEnd
+			continue
+		}
+		if MatchFourCC(data, off + 4, 0x73u8, 0x65u8, 0x6Eu8, 0x63u8) {
+			if !allowEncrypted {
+				return .Err(ErrAt(.UnsupportedFeature, "MP4 DRM/CENC encryption is not supported", off))
+			}
+			if cenc.sencBoxes.Len() >= MAX_CENC_BOXES {
+				return .Err(ErrAt(.LimitExceeded, "MP4 senc box count exceeds limit", off))
+			}
+			let tid: I32 = if inTraf && hasTfhd {
+				curTfhd.trackId
+			} else {
+				0
+			}
+			let ivSize = LookupTrackDefaultIvSize(cenc, tid)
+			let senc = match ParseMp4SencBox(data[payloadStart..boxEnd], tid, ivSize, limits) {
+				.Ok(v) => v
+				.Err(e) => return .Err(e)
+			}
+			cenc.sencBoxes.Push(senc)
+			off = boxEnd
+			continue
 		}
 
 		if inTrak {
@@ -216,7 +339,7 @@ fun ParseMp4(data: Slice[U8], limits: MediaLimits) -> Mp4ParseResult ! MediaErro
 			} else if MatchFourCC(data, off + 4, 0x68u8, 0x64u8, 0x6Cu8, 0x72u8) {
 				ParseMp4Hdlr(data, payloadStart, boxEnd, var curTrack)
 			} else if MatchFourCC(data, off + 4, 0x73u8, 0x74u8, 0x73u8, 0x64u8) {
-				match ParseMp4Stsd(data, payloadStart, boxEnd, var curTrack) {
+				match ParseMp4Stsd(data, payloadStart, boxEnd, limits, allowEncrypted, var curTrack, var cenc) {
 					.Ok(_) => {}
 					.Err(e) => return .Err(e)
 				}
@@ -256,11 +379,74 @@ fun ParseMp4(data: Slice[U8], limits: MediaLimits) -> Mp4ParseResult ! MediaErro
 					.Err(e) => return .Err(e)
 				}
 			}
+		} else if inMvex {
+			if MatchFourCC(data, off + 4, 0x74u8, 0x72u8, 0x65u8, 0x78u8) {
+				let trex = match ParseMp4Trex(data, payloadStart, boxEnd) {
+					.Ok(v) => v
+					.Err(e) => return .Err(e)
+				}
+				if trexList.Len() < limits.maxTracks {
+					trexList.Push(trex)
+				}
+			}
+		} else if inTraf {
+			if MatchFourCC(data, off + 4, 0x74u8, 0x66u8, 0x68u8, 0x64u8) {
+				let tfhd = match ParseMp4Tfhd(data, payloadStart, boxEnd) {
+					.Ok(v) => v
+					.Err(e) => return .Err(e)
+				}
+				curTfhd = tfhd
+				hasTfhd = true
+				curTrafDts = LookupTrackDts(trackDtsIds, trackDtsVals, curTfhd.trackId)
+				curTrafDataOff = -1
+			} else if MatchFourCC(data, off + 4, 0x74u8, 0x66u8, 0x64u8, 0x74u8) {
+				curTrafDts = match ParseMp4Tfdt(data, payloadStart, boxEnd) {
+					.Ok(v) => v
+					.Err(e) => return .Err(e)
+				}
+			} else if MatchFourCC(data, off + 4, 0x74u8, 0x72u8, 0x75u8, 0x6Eu8) {
+				if !hasTfhd {
+					return .Err(ErrAt(.InvalidFormat, "MP4 trun appeared before tfhd in traf", off))
+				}
+				let trexOpt = LookupTrex(trexList, curTfhd.trackId)
+				let updated = match ParseMp4TrunIntoPackets(
+					data,
+					payloadStart,
+					boxEnd,
+					n,
+					moofStartOff,
+					curTfhd,
+					trexOpt,
+					var curTrafDts,
+					var curTrafDataOff,
+					limits,
+					var packets,
+				) {
+					.Ok(u) => u
+					.Err(e) => return .Err(e)
+				}
+				curTrafDts = updated.0
+				curTrafDataOff = updated.1
+			}
+		} else if inMoof {
+			if MatchFourCC(data, off + 4, 0x6Du8, 0x66u8, 0x68u8, 0x64u8) {
+				let seq = match ParseMp4Mfhd(data, payloadStart, boxEnd) {
+					.Ok(v) => v
+					.Err(e) => return .Err(e)
+				}
+				fragSeqs.Push(seq)
+			}
 		}
 		off = boxEnd
 	}
-	if tracks.Len() == 0 {
+	if tracks.Len() == 0 && !(allowEncrypted && cenc.IsEncrypted()) {
 		return .Err(ErrNew(.InvalidFormat, "MP4 contains no tracks"))
 	}
-	.Ok(Mp4ParseResult{ tracks: tracks; packets: packets })
+	.Ok(Mp4ParseResult{
+		tracks: tracks
+		packets: packets
+		cenc: cenc
+		trexList: trexList
+		fragmentSequences: fragSeqs
+	})
 }

@@ -242,20 +242,27 @@ fun MuxMp4(tracks: List[MediaTrack], packets: List[MediaPacket], limits: MediaLi
 		}
 		EndMp4Box(var out, stts)
 
-		// ctts: v1 signed offsets if any packet has pts != dts.
+		// ctts: v0 unsigned when all CTS >= 0, v1 signed when any B-frame has negative CTS.
 		var needCtts = false
+		var needSignedCtts = false
 		k = 0
 		for k < sampleIdx.Len() {
 			let pkt = packets[sampleIdx[k]]
-			if pkt.pts != pkt.dts {
+			let diff = pkt.pts - pkt.dts
+			if diff < -2147483647 || diff > 2147483647 {
+				return .Err(ErrNew(.InvalidArgument, "MP4 packet CTS offset out of signed 32-bit range"))
+			}
+			if diff != 0 {
 				needCtts = true
-				break
+				if diff < 0 {
+					needSignedCtts = true
+				}
 			}
 			k += 1
 		}
 		if needCtts {
 			let ctts = BeginMp4Box(var out, "ctts")
-			PushU32BE(var out, 0x01000000) // version 1
+			PushU32BE(var out, if needSignedCtts { 0x01000000 } else { 0 })
 			PushU32BE(var out, sampleIdx.Len())
 			k = 0
 			for k < sampleIdx.Len() {

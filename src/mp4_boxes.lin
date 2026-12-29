@@ -1,8 +1,15 @@
 //! ISOBMFF / MP4 box header and sample-table parsers.
 
+const MP4_FRAME_OTHER: I64 = 0
+const MP4_FRAME_TRAK: I64 = 1
+const MP4_FRAME_MOOF: I64 = 2
+const MP4_FRAME_TRAF: I64 = 3
+const MP4_FRAME_MVEX: I64 = 4
+
 struct Mp4BoxFrame {
+	startOff: I64
 	endOff: I64
-	isTrak: Bool
+	kind: I64
 }
 
 struct Mp4TrackBuild {
@@ -43,6 +50,9 @@ struct Mp4PacketRef {
 struct Mp4ParseResult {
 	tracks: List[MediaTrack]
 	packets: List[Mp4PacketRef]
+	cenc: Mp4CencInfo
+	trexList: List[Mp4TrexDefaults]
+	fragmentSequences: List[I64]
 }
 
 fun NewMp4TrackBuild() -> Mp4TrackBuild {
@@ -211,7 +221,15 @@ fun ParseMp4Hdlr(data: Slice[U8], start: I64, end: I64, var tb: Mp4TrackBuild) {
 	}
 }
 
-fun ParseMp4Stsd(data: Slice[U8], start: I64, end: I64, var tb: Mp4TrackBuild) -> Unit ! MediaError {
+fun ParseMp4Stsd(
+	data: Slice[U8],
+	start: I64,
+	end: I64,
+	limits: MediaLimits,
+	allowEncrypted: Bool,
+	var tb: Mp4TrackBuild,
+	var cenc: Mp4CencInfo,
+) -> Unit ! MediaError {
 	if end - start < 8 {
 		return .Err(ErrAt(.Truncated, "MP4 stsd truncated", start))
 	}
@@ -228,6 +246,11 @@ fun ParseMp4Stsd(data: Slice[U8], start: I64, end: I64, var tb: Mp4TrackBuild) -
 		return .Err(ErrAt(.InvalidFormat, "MP4 stsd entry size out of bounds", eOff))
 	}
 	tb.codecTag = ReadFourCC(data, eOff + 4)
+	let isEncEntry = MatchFourCC(data, eOff + 4, 0x65u8, 0x6Eu8, 0x63u8, 0x76u8) ||
+		MatchFourCC(data, eOff + 4, 0x65u8, 0x6Eu8, 0x63u8, 0x61u8)
+	if isEncEntry && !allowEncrypted {
+		return .Err(ErrAt(.UnsupportedFeature, "MP4 DRM/CENC encryption is not supported", eOff))
+	}
 	let eEnd = eOff + eSize
 	match tb.kind {
 		.Video => {
@@ -259,6 +282,12 @@ fun ParseMp4Stsd(data: Slice[U8], start: I64, end: I64, var tb: Mp4TrackBuild) -
 		}
 		_ => {}
 	}
+	if isEncEntry {
+		let _foundSinf = match ParseMp4StsdSinfChildren(data, eOff, eEnd, tb.kind, tb.id, tb.codecTag, limits, var cenc) {
+			.Ok(f) => f
+			.Err(e) => return .Err(e)
+		}
+	}
 	.Ok(.())
 }
 
@@ -279,10 +308,16 @@ fun ParseMp4Stts(
 	if count > limits.maxPackets {
 		return .Err(ErrAt(.LimitExceeded, "MP4 stts entry count exceeds maxPackets", start))
 	}
+	var totalSamples: I64 = 0
 	var i: I64 = 0
 	for i < count {
 		let o = start + 8 + i * 8
-		tb.sttsCounts.Push(ReadU32BE(data, o))
+		let sc = ReadU32BE(data, o)
+		if sc > limits.maxPackets - totalSamples {
+			return .Err(ErrAt(.LimitExceeded, "MP4 stts total sample count exceeds maxPackets", o))
+		}
+		totalSamples += sc
+		tb.sttsCounts.Push(sc)
 		tb.sttsDeltas.Push(ReadU32BE(data, o + 4))
 		i += 1
 	}
@@ -300,6 +335,9 @@ fun ParseMp4Ctts(
 		return .Err(ErrAt(.Truncated, "MP4 ctts truncated", start))
 	}
 	let version = data[start] as I64
+	if version > 1 {
+		return .Err(ErrAt(.UnsupportedFeature, "unsupported MP4 ctts version", start))
+	}
 	let count = ReadU32BE(data, start + 4)
 	if count > (end - start - 8) / 8 {
 		return .Err(ErrAt(.Truncated, "MP4 ctts entries exceed box size", start))
@@ -307,14 +345,28 @@ fun ParseMp4Ctts(
 	if count > limits.maxPackets {
 		return .Err(ErrAt(.LimitExceeded, "MP4 ctts entry count exceeds maxPackets", start))
 	}
+	var totalSamples: I64 = 0
 	var i: I64 = 0
 	for i < count {
 		let o = start + 8 + i * 8
-		tb.cttsCounts.Push(ReadU32BE(data, o))
+		let sc = ReadU32BE(data, o)
+		if sc > limits.maxPackets - totalSamples {
+			return .Err(ErrAt(.LimitExceeded, "MP4 ctts total sample count exceeds maxPackets", o))
+		}
+		totalSamples += sc
+		tb.cttsCounts.Push(sc)
 		if version == 1 {
-			tb.cttsOffsets.Push(ReadI32BE(data, o + 4))
+			let signedOff = ReadI32BE(data, o + 4)
+			if signedOff == -2147483648 {
+				return .Err(ErrAt(.CorruptStream, "MP4 ctts v1 I32_MIN offset bomb rejected", o + 4))
+			}
+			tb.cttsOffsets.Push(signedOff)
 		} else {
-			tb.cttsOffsets.Push(ReadU32BE(data, o + 4))
+			let unsignedOff = ReadU32BE(data, o + 4)
+			if unsignedOff >= 2147483648 {
+				return .Err(ErrAt(.CorruptStream, "MP4 ctts v0 unsigned high-bit CTS bomb rejected", o + 4))
+			}
+			tb.cttsOffsets.Push(unsignedOff)
 		}
 		i += 1
 	}

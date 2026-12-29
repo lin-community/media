@@ -6,6 +6,7 @@ pub struct Demuxer {
 	tracks: List[MediaTrack]
 	mp4Data: Slice[U8]
 	mp4Refs: List[Mp4PacketRef]
+	mp4Cenc: Mp4CencInfo
 	packets: List[MediaPacket]
 	useMp4Refs: Bool
 	cursor: I64
@@ -20,6 +21,15 @@ def Demuxer {
 
 	/// Opens a container buffer enforcing caller-supplied resource `limits`.
 	pub fun OpenWithLimits(data: Slice[U8], limits: MediaLimits) -> Demuxer ! MediaError {
+		Demuxer.openInternal(data, limits, false)
+	}
+
+	/// Opens a container buffer allowing CENC-encrypted MP4/fMP4 containers (exposes raw sample bytes + `CencInfo()`).
+	pub fun OpenEncrypted(data: Slice[U8], limits: MediaLimits) -> Demuxer ! MediaError {
+		Demuxer.openInternal(data, limits, true)
+	}
+
+	fun openInternal(data: Slice[U8], limits: MediaLimits, allowEncrypted: Bool) -> Demuxer ! MediaError {
 		match limits.Validate() {
 			.Ok(_) => {}
 			.Err(e) => return .Err(e)
@@ -33,7 +43,7 @@ def Demuxer {
 		}
 		match fmt {
 			.Mp4 => {
-				let res = match ParseMp4(data, limits) {
+				let res = match ParseMp4Internal(data, limits, allowEncrypted) {
 					.Ok(v) => v
 					.Err(e) => return .Err(e)
 				}
@@ -42,6 +52,7 @@ def Demuxer {
 					tracks: res.tracks
 					mp4Data: data
 					mp4Refs: res.packets
+					mp4Cenc: res.cenc
 					packets: []
 					useMp4Refs: true
 					cursor: 0
@@ -58,6 +69,7 @@ def Demuxer {
 					tracks: res.tracks
 					mp4Data: data[0..0]
 					mp4Refs: []
+					mp4Cenc: Mp4CencInfo.Empty()
 					packets: res.packets
 					useMp4Refs: false
 					cursor: 0
@@ -74,6 +86,7 @@ def Demuxer {
 					tracks: res.tracks
 					mp4Data: data[0..0]
 					mp4Refs: []
+					mp4Cenc: Mp4CencInfo.Empty()
 					packets: res.packets
 					useMp4Refs: false
 					cursor: 0
@@ -90,6 +103,7 @@ def Demuxer {
 					tracks: res.tracks
 					mp4Data: data[0..0]
 					mp4Refs: []
+					mp4Cenc: Mp4CencInfo.Empty()
 					packets: res.packets
 					useMp4Refs: false
 					cursor: 0
@@ -106,6 +120,7 @@ def Demuxer {
 					tracks: res.tracks
 					mp4Data: data[0..0]
 					mp4Refs: []
+					mp4Cenc: Mp4CencInfo.Empty()
 					packets: res.packets
 					useMp4Refs: false
 					cursor: 0
@@ -122,6 +137,7 @@ def Demuxer {
 					tracks: res.tracks
 					mp4Data: data[0..0]
 					mp4Refs: []
+					mp4Cenc: Mp4CencInfo.Empty()
 					packets: res.packets
 					useMp4Refs: false
 					cursor: 0
@@ -129,6 +145,11 @@ def Demuxer {
 				})
 			}
 		}
+	}
+
+	/// Returns parsed MP4/fMP4 CENC encryption metadata (`pssh`, `sinf`/`tenc`, `senc`).
+	pub fun CencInfo(self) -> Mp4CencInfo {
+		self.mp4Cenc
 	}
 
 	/// Returns the detected container format.

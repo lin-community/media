@@ -1,0 +1,846 @@
+@file:When(BuildTarget.IS_TEST)
+
+import audio
+import std.testing
+
+fun BuildPsshBoxBytes(version: U8, systemId: List[U8], kids: List[List[U8]], initData: List[U8]) -> List[U8] {
+	var out: List[U8] = []
+	let psshPos = BeginMp4Box(var out, "pssh")
+	out.Push(version)
+	out.Push(0u8)
+	out.Push(0u8)
+	out.Push(0u8)
+	out.AppendSlice(systemId.AsSlice())
+	if version == 1u8 {
+		PushU32BE(var out, kids.Len())
+		var i: I64 = 0
+		for i < kids.Len() {
+			out.AppendSlice(kids[i].AsSlice())
+			i += 1
+		}
+	}
+	PushU32BE(var out, initData.Len())
+	out.AppendSlice(initData.AsSlice())
+	EndMp4Box(var out, psshPos)
+	out
+}
+
+fun BuildSinfBoxBytes(
+	origFmt: String,
+	schemeType: String,
+	schemeVer: I64,
+	schemeUri: String,
+	tencVer: U8,
+	cryptBlocks: U8,
+	skipBlocks: U8,
+	isProtected: U8,
+	ivSize: U8,
+	kid: List[U8],
+	constIv: List[U8],
+) -> List[U8] {
+	var out: List[U8] = []
+	let sinf = BeginMp4Box(var out, "sinf")
+
+	let frma = BeginMp4Box(var out, "frma")
+	PushFourCC(var out, origFmt)
+	EndMp4Box(var out, frma)
+
+	let schm = BeginMp4Box(var out, "schm")
+	let flags: I64 = if schemeUri.Len() > 0 { 1 } else { 0 }
+	PushU32BE(var out, flags)
+	PushFourCC(var out, schemeType)
+	PushU32BE(var out, schemeVer)
+	if schemeUri.Len() > 0 {
+		out.AppendSlice(schemeUri.Bytes())
+		out.Push(0u8)
+	}
+	EndMp4Box(var out, schm)
+
+	let schi = BeginMp4Box(var out, "schi")
+	let tenc = BeginMp4Box(var out, "tenc")
+	out.Push(tencVer)
+	out.Push(0u8)
+	out.Push(0u8)
+	out.Push(0u8)
+	out.Push(0u8) // reserved
+	out.Push(((cryptBlocks & 0x0Fu8) << 4u8) | (skipBlocks & 0x0Fu8))
+	out.Push(isProtected)
+	out.Push(ivSize)
+	out.AppendSlice(kid.AsSlice())
+	if isProtected == 1u8 && ivSize == 0u8 {
+		out.Push(constIv.Len() as U8)
+		out.AppendSlice(constIv.AsSlice())
+	}
+	EndMp4Box(var out, tenc)
+	EndMp4Box(var out, schi)
+
+	EndMp4Box(var out, sinf)
+	out
+}
+
+fun BuildSencBoxBytes(ivs: List[List[U8]], clearBytes: List[I64], encBytes: List[I64]) -> List[U8] {
+	var out: List[U8] = []
+	let senc = BeginMp4Box(var out, "senc")
+	let hasSubs = clearBytes.Len() == ivs.Len() && encBytes.Len() == ivs.Len()
+	PushU32BE(var out, if hasSubs { 2 } else { 0 })
+	PushU32BE(var out, ivs.Len())
+	var i: I64 = 0
+	for i < ivs.Len() {
+		out.AppendSlice(ivs[i].AsSlice())
+		if hasSubs {
+			PushU16BE(var out, 1) // 1 subsample entry
+			PushU16BE(var out, clearBytes[i])
+			PushU32BE(var out, encBytes[i])
+		}
+		i += 1
+	}
+	EndMp4Box(var out, senc)
+	out
+}
+
+@Test
+fun TestFmp4FragmentedMuxDemuxRoundTrip(t: ^testing.Test) {
+	let limits = MediaLimits.Default()
+	let tracks: List[MediaTrack] = [
+		MediaTrack{
+			id: 1
+			kind: .Video
+			codecTag: "avc1"
+			timebaseNum: 1
+			timebaseDen: 90000
+			width: 1280
+			height: 720
+		},
+		MediaTrack{
+			id: 2
+			kind: .Audio
+			codecTag: "mp4a"
+			timebaseNum: 1
+			timebaseDen: 48000
+			sampleRate: 48000
+			channels: 2
+		},
+	]
+
+	let v0 = MakeBytes(48, 10)
+	let v1 = MakeBytes(32, 11)
+	let v2 = MakeBytes(24, 12)
+	let a0 = MakeBytes(20, 13)
+	let v3 = MakeBytes(44, 14)
+	let a1 = MakeBytes(22, 15)
+
+	// Fragment 1 has B-frame negative CTS (v2: dts=6000, pts=3000 -> cts=-3000 via trun v1).
+	let frag1 = Fmp4FragmentSpec{
+		sequenceNumber: 1
+		packets: [
+			MediaPacket{
+				trackId: 1
+				pts: 0
+				dts: 0
+				duration: 3000
+				keyframe: true
+				data: v0
+			},
+			MediaPacket{
+				trackId: 1
+				pts: 9000
+				dts: 3000
+				duration: 3000
+				keyframe: false
+				data: v1
+			},
+			MediaPacket{
+				trackId: 1
+				pts: 3000
+				dts: 6000
+				duration: 3000
+				keyframe: false
+				data: v2
+			},
+			MediaPacket{
+				trackId: 2
+				pts: 0
+				dts: 0
+				duration: 1024
+				keyframe: true
+				data: a0
+			},
+		]
+	}
+	let frag2 = Fmp4FragmentSpec{
+		sequenceNumber: 2
+		packets: [
+			MediaPacket{
+				trackId: 1
+				pts: 12000
+				dts: 9000
+				duration: 3000
+				keyframe: true
+				data: v3
+			},
+			MediaPacket{
+				trackId: 2
+				pts: 1024
+				dts: 1024
+				duration: 1024
+				keyframe: true
+				data: a1
+			},
+		]
+	}
+
+	let fmp4Bytes = match MuxFmp4(tracks, [frag1, frag2], limits) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	AssertFormat(t, DetectContainerFormat(fmp4Bytes.AsSlice()), .Mp4, "fmp4 detect")
+
+	var dmx = match Demuxer.OpenWithLimits(fmp4Bytes.AsSlice(), limits) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(dmx.Tracks().Len(), 2, "fmp4 track count")
+	t.Equal(dmx.Tracks()[0].width, 1280, "fmp4 width")
+	t.Equal(dmx.Tracks()[1].sampleRate, 48000, "fmp4 audio sr")
+	t.Equal(dmx.PacketCount(), 6, "fmp4 total packet count across 2 fragments")
+
+	let got: List[MediaPacket] = []
+	for true {
+		match dmx.NextPacket() {
+			.Ok(opt) => match opt {
+				.Some(p) => got.Push(p)
+				.None => break
+			}
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+	}
+	t.Equal(got.Len(), 6, "fmp4 read 6 packets")
+	// Verify B-frame PTS/DTS separation in fragment 1.
+	t.Equal(got[0].dts, 0, "f1 v0 dts")
+	t.Equal(got[0].pts, 0, "f1 v0 pts")
+	t.Assert(got[0].keyframe, "f1 v0 keyframe")
+	AssertBytesEq(t, got[0].data.AsSlice(), v0.AsSlice(), "f1 v0 payload")
+
+	t.Equal(got[1].dts, 3000, "f1 v1 dts")
+	t.Equal(got[1].pts, 9000, "f1 v1 pts")
+	t.Assert(!got[1].keyframe, "f1 v1 non-keyframe")
+
+	t.Equal(got[2].dts, 6000, "f1 v2 B-frame dts")
+	t.Equal(got[2].pts, 3000, "f1 v2 B-frame pts < dts")
+	AssertBytesEq(t, got[2].data.AsSlice(), v2.AsSlice(), "f1 v2 payload")
+
+	t.Equal(got[3].trackId, 2, "f1 a0 trackId")
+	AssertBytesEq(t, got[3].data.AsSlice(), a0.AsSlice(), "f1 a0 payload")
+
+	// Fragment 2 continuation via tfdt.
+	t.Equal(got[4].trackId, 1, "f2 v3 trackId")
+	t.Equal(got[4].dts, 9000, "f2 v3 dts")
+	t.Equal(got[4].pts, 12000, "f2 v3 pts")
+	t.Assert(got[4].keyframe, "f2 v3 keyframe")
+	AssertBytesEq(t, got[4].data.AsSlice(), v3.AsSlice(), "f2 v3 payload")
+
+	t.Equal(got[5].trackId, 2, "f2 a1 trackId")
+	t.Equal(got[5].dts, 1024, "f2 a1 dts")
+	AssertBytesEq(t, got[5].data.AsSlice(), a1.AsSlice(), "f2 a1 payload")
+}
+
+@Test
+fun TestMp4CttsBFramesAndBombs(t: ^testing.Test) {
+	let limits = MediaLimits.Default()
+	// 1. Classic MP4 B-frame stream using v1 signed ctts (negative CTS offsets).
+	var mux = match Muxer.New(.Mp4) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let vid = match mux.AddTrack(MediaTrack{
+		id: 1
+		kind: .Video
+		codecTag: "avc1"
+		timebaseNum: 1
+		timebaseDen: 90000
+		width: 640
+		height: 360
+	}) {
+		.Ok(id) => id
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let dtsArr: List[I64] = [0, 3000, 6000, 9000]
+	let ptsArr: List[I64] = [0, 9000, 3000, 6000]
+	var i: I64 = 0
+	for i < 4 {
+		match mux.WritePacket(MediaPacket{
+			trackId: vid
+			pts: ptsArr[i]
+			dts: dtsArr[i]
+			duration: 3000
+			keyframe: i == 0
+			data: MakeBytes(24, i + 1)
+		}) {
+			.Ok(_) => {}
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		i += 1
+	}
+	let mp4Bytes = match mux.Finish() {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	var dmx = match Demuxer.Open(mp4Bytes.AsSlice()) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	i = 0
+	for i < 4 {
+		match dmx.NextPacket() {
+			.Ok(opt) => match opt {
+				.Some(pkt) => {
+					t.Equal(pkt.dts, dtsArr[i], "ctts v1 dts[${i}]")
+					t.Equal(pkt.pts, ptsArr[i], "ctts v1 pts[${i}]")
+				}
+				.None => t.Fail("missing packet ${i}")
+			}
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		i += 1
+	}
+
+	// 2. Adversarial ctts bombs:
+	// (a) v0 unsigned high-bit bomb (0xFFFFFFFF).
+	var tb = NewMp4TrackBuild()
+	var cttsV0Bomb: List[U8] = []
+	PushU32BE(var cttsV0Bomb, 0) // v0
+	PushU32BE(var cttsV0Bomb, 1) // 1 entry
+	PushU32BE(var cttsV0Bomb, 1) // count=1
+	PushU32BE(var cttsV0Bomb, 0xFFFFFFFF) // negative-as-unsigned bomb
+	match ParseMp4Ctts(cttsV0Bomb.AsSlice(), 0, cttsV0Bomb.Len(), limits, var tb) {
+		.Ok(_) => t.Fail("ctts v0 high-bit bomb must fail")
+		.Err(e) => ExpectErrKind(t, .Some(e.kind), .CorruptStream, "ctts v0 high-bit bomb")
+	}
+
+	// (b) v1 I32_MIN (-2147483648) bomb.
+	var cttsI32Min: List[U8] = []
+	PushU32BE(var cttsI32Min, 0x01000000) // v1
+	PushU32BE(var cttsI32Min, 1)
+	PushU32BE(var cttsI32Min, 1)
+	PushU32BE(var cttsI32Min, 0x80000000)
+	match ParseMp4Ctts(cttsI32Min.AsSlice(), 0, cttsI32Min.Len(), limits, var tb) {
+		.Ok(_) => t.Fail("ctts v1 I32_MIN bomb must fail")
+		.Err(e) => ExpectErrKind(t, .Some(e.kind), .CorruptStream, "ctts v1 I32_MIN bomb")
+	}
+
+	// (c) ctts total sample-count bomb exceeding maxPackets.
+	var cttsCountBomb: List[U8] = []
+	PushU32BE(var cttsCountBomb, 0)
+	PushU32BE(var cttsCountBomb, 2)
+	PushU32BE(var cttsCountBomb, 400000)
+	PushU32BE(var cttsCountBomb, 0)
+	PushU32BE(var cttsCountBomb, 400000)
+	PushU32BE(var cttsCountBomb, 0)
+	match ParseMp4Ctts(cttsCountBomb.AsSlice(), 0, cttsCountBomb.Len(), limits, var tb) {
+		.Ok(_) => t.Fail("ctts sample-count bomb must fail")
+		.Err(e) => ExpectErrKind(t, .Some(e.kind), .LimitExceeded, "ctts sample-count bomb")
+	}
+
+	// (d) Negative PTS bomb (dts=0, cts=-5000 -> pts=-5000 < 0).
+	match CheckedPtsFromDtsCts(0, -5000, 0) {
+		.Ok(_) => t.Fail("negative PTS bomb must fail")
+		.Err(e) => ExpectErrKind(t, .Some(e.kind), .CorruptStream, "negative pts bomb")
+	}
+
+	// (e) Huge trun sample_count bomb (0x7FFFFFFF).
+	var trunBomb: List[U8] = []
+	PushU32BE(var trunBomb, 0x00000200) // v0, sample_size_present
+	PushU32BE(var trunBomb, 0x7FFFFFFF) // huge sample_count
+	var pktsOut: List[Mp4PacketRef] = []
+	var dtsCur: I64 = 0
+	var offCur: I64 = 0
+	match ParseMp4TrunIntoPackets(
+		trunBomb.AsSlice(),
+		0,
+		trunBomb.Len(),
+		1024,
+		0,
+		DefaultTfhd(),
+		.None,
+		var dtsCur,
+		var offCur,
+		limits,
+		var pktsOut,
+	) {
+		.Ok(_) => t.Fail("huge trun sample_count bomb must fail")
+		.Err(e) => ExpectErrKind(t, .Some(e.kind), .LimitExceeded, "trun sample_count bomb")
+	}
+}
+
+@Test
+fun TestMp4CencMetadataAndBombs(t: ^testing.Test) {
+	let limits = MediaLimits.Default()
+	let widevineSysId = MakeBytes(16, 1)
+	let kid0 = MakeBytes(16, 2)
+	let kid1 = MakeBytes(16, 3)
+	let initPayload = MakeBytes(12, 4)
+
+	// Build full CENC-protected fMP4 stream with encv -> sinf(frma/schm/schi/tenc) + pssh v1 + moof/traf/senc + mdat.
+	let sinfBox = BuildSinfBoxBytes(
+		"avc1",
+		"cenc",
+		0x00010000,
+		"urn:mpeg:dash:mp4protection:2011",
+		1u8,
+		1u8,
+		9u8,
+		1u8,
+		8u8,
+		kid0,
+		[],
+	)
+	let psshBox = BuildPsshBoxBytes(1u8, widevineSysId, [kid0, kid1], initPayload)
+
+	var cencMp4: List[U8] = []
+	let ftyp = BeginMp4Box(var cencMp4, "ftyp")
+	PushFourCC(var cencMp4, "iso5")
+	PushU32BE(var cencMp4, 512)
+	PushFourCC(var cencMp4, "iso5")
+	EndMp4Box(var cencMp4, ftyp)
+
+	let moov = BeginMp4Box(var cencMp4, "moov")
+	let trak = BeginMp4Box(var cencMp4, "trak")
+	let tkhd = BeginMp4Box(var cencMp4, "tkhd")
+	PushU32BE(var cencMp4, 3)
+	PushU32BE(var cencMp4, 0)
+	PushU32BE(var cencMp4, 0)
+	PushU32BE(var cencMp4, 1) // trackId=1
+	var pad: I64 = 0
+	for pad < 60 {
+		cencMp4.Push(0u8)
+		pad += 1
+	}
+	PushU32BE(var cencMp4, 640 << 16)
+	PushU32BE(var cencMp4, 360 << 16)
+	EndMp4Box(var cencMp4, tkhd)
+
+	let mdia = BeginMp4Box(var cencMp4, "mdia")
+	let hdlr = BeginMp4Box(var cencMp4, "hdlr")
+	PushU32BE(var cencMp4, 0)
+	PushU32BE(var cencMp4, 0)
+	PushFourCC(var cencMp4, "vide")
+	PushU32BE(var cencMp4, 0)
+	PushU32BE(var cencMp4, 0)
+	PushU32BE(var cencMp4, 0)
+	cencMp4.Push(0u8)
+	EndMp4Box(var cencMp4, hdlr)
+
+	let minf = BeginMp4Box(var cencMp4, "minf")
+	let stbl = BeginMp4Box(var cencMp4, "stbl")
+	let stsd = BeginMp4Box(var cencMp4, "stsd")
+	PushU32BE(var cencMp4, 0)
+	PushU32BE(var cencMp4, 1)
+	let encv = BeginMp4Box(var cencMp4, "encv")
+	pad = 0
+	for pad < 6 {
+		cencMp4.Push(0u8)
+		pad += 1
+	}
+	PushU16BE(var cencMp4, 1) // data_ref_index
+	PushU16BE(var cencMp4, 0)
+	PushU16BE(var cencMp4, 0)
+	PushU32BE(var cencMp4, 0)
+	PushU32BE(var cencMp4, 0)
+	PushU32BE(var cencMp4, 0)
+	PushU16BE(var cencMp4, 640)
+	PushU16BE(var cencMp4, 360)
+	PushU32BE(var cencMp4, 0x00480000)
+	PushU32BE(var cencMp4, 0x00480000)
+	PushU32BE(var cencMp4, 0)
+	PushU16BE(var cencMp4, 1)
+	pad = 0
+	for pad < 32 {
+		cencMp4.Push(0u8)
+		pad += 1
+	}
+	PushU16BE(var cencMp4, 0x0018)
+	PushU16BE(var cencMp4, 0xFFFF)
+	cencMp4.AppendSlice(sinfBox.AsSlice())
+	EndMp4Box(var cencMp4, encv)
+	EndMp4Box(var cencMp4, stsd)
+	EndMp4Box(var cencMp4, stbl)
+	EndMp4Box(var cencMp4, minf)
+	EndMp4Box(var cencMp4, mdia)
+	EndMp4Box(var cencMp4, trak)
+	cencMp4.AppendSlice(psshBox.AsSlice())
+	EndMp4Box(var cencMp4, moov)
+
+	// Fragment with senc + trun + mdat
+	let cipherSample = MakeBytes(32, 99)
+	let iv0 = MakeBytes(8, 77)
+	let sencBox = BuildSencBoxBytes([iv0], [8], [24])
+
+	let moofStart = BeginMp4Box(var cencMp4, "moof")
+	let mfhd = BeginMp4Box(var cencMp4, "mfhd")
+	PushU32BE(var cencMp4, 0)
+	PushU32BE(var cencMp4, 1)
+	EndMp4Box(var cencMp4, mfhd)
+
+	let traf = BeginMp4Box(var cencMp4, "traf")
+	let tfhd = BeginMp4Box(var cencMp4, "tfhd")
+	PushU32BE(var cencMp4, 0x00020000)
+	PushU32BE(var cencMp4, 1)
+	EndMp4Box(var cencMp4, tfhd)
+
+	let tfdt = BeginMp4Box(var cencMp4, "tfdt")
+	PushU32BE(var cencMp4, 0)
+	PushU32BE(var cencMp4, 0)
+	EndMp4Box(var cencMp4, tfdt)
+
+	cencMp4.AppendSlice(sencBox.AsSlice())
+
+	let trun = BeginMp4Box(var cencMp4, "trun")
+	PushU32BE(var cencMp4, 0x00000301) // data_offset + dur + size
+	PushU32BE(var cencMp4, 1)
+	let patchPos = cencMp4.Len()
+	PushU32BE(var cencMp4, 0)
+	PushU32BE(var cencMp4, 3000)
+	PushU32BE(var cencMp4, cipherSample.Len())
+	EndMp4Box(var cencMp4, trun)
+	EndMp4Box(var cencMp4, traf)
+	EndMp4Box(var cencMp4, moofStart)
+	PutU32BE(var cencMp4, patchPos, cencMp4.Len() - moofStart + 8)
+
+	let mdat = BeginMp4Box(var cencMp4, "mdat")
+	cencMp4.AppendSlice(cipherSample.AsSlice())
+	EndMp4Box(var cencMp4, mdat)
+
+	// 1. Default clear Demuxer.Open rejects encrypted content with UnsupportedFeature.
+	match Demuxer.Open(cencMp4.AsSlice()) {
+		.Ok(_) => t.Fail("clear Demuxer.Open must reject encrypted stream")
+		.Err(e) => ExpectErrKind(t, .Some(e.kind), .UnsupportedFeature, "clear open rejects cenc")
+	}
+
+	// 2. Demuxer.OpenEncrypted succeeds and exposes full CENC metadata + raw ciphertext packet.
+	var encDmx = match Demuxer.OpenEncrypted(cencMp4.AsSlice(), limits) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let info = encDmx.CencInfo()
+	t.Assert(info.IsEncrypted(), "expected IsEncrypted() == true")
+	t.Equal(info.psshBoxes.Len(), 1, "pssh count")
+	t.Equal(info.psshBoxes[0].version, 1u8, "pssh v1")
+	t.Equal(info.psshBoxes[0].keyIds.Len(), 2, "pssh v1 KID count")
+	AssertBytesEq(t, info.psshBoxes[0].systemId.AsSlice(), widevineSysId.AsSlice(), "pssh systemId")
+	AssertBytesEq(t, info.psshBoxes[0].initData.AsSlice(), initPayload.AsSlice(), "pssh initData")
+
+	t.Equal(info.sinfBoxes.Len(), 1, "sinf count")
+	t.Equal(info.sinfBoxes[0].originalFormat, "avc1", "frma originalFormat")
+	match info.sinfBoxes[0].scheme {
+		.Some(s) => {
+			t.Equal(s.schemeType, "cenc", "schm schemeType")
+			t.Equal(s.schemeVersion, 0x00010000u32, "schm version")
+			t.Equal(s.schemeUri, "urn:mpeg:dash:mp4protection:2011", "schm uri")
+		}
+		.None => t.Fail("missing schm in sinf")
+	}
+	match info.sinfBoxes[0].tenc {
+		.Some(te) => {
+			t.Equal(te.defaultCryptByteBlock, 1u8, "tenc crypt")
+			t.Equal(te.defaultSkipByteBlock, 9u8, "tenc skip")
+			t.Equal(te.defaultIsProtected, 1u8, "tenc isProtected")
+			t.Equal(te.defaultPerSampleIvSize, 8u8, "tenc ivSize")
+			AssertBytesEq(t, te.defaultKid.AsSlice(), kid0.AsSlice(), "tenc defaultKid")
+		}
+		.None => t.Fail("missing tenc in sinf")
+	}
+
+	t.Equal(info.sencBoxes.Len(), 1, "senc count")
+	t.Assert(info.sencBoxes[0].hasSubsamples, "senc hasSubsamples")
+	t.Equal(info.sencBoxes[0].samples.Len(), 1, "senc sample count")
+	AssertBytesEq(t, info.sencBoxes[0].samples[0].iv.AsSlice(), iv0.AsSlice(), "senc iv0")
+	t.Equal(info.sencBoxes[0].samples[0].subsamples[0].clearBytes, 8, "senc clearBytes")
+	t.Equal(info.sencBoxes[0].samples[0].subsamples[0].encryptedBytes, 24, "senc encBytes")
+
+	match encDmx.NextPacket() {
+		.Ok(opt) => match opt {
+			.Some(pkt) => AssertBytesEq(t, pkt.data.AsSlice(), cipherSample.AsSlice(), "encrypted pkt payload")
+			.None => t.Fail("missing encrypted packet")
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// 3. cbcs constant-IV tenc check.
+	let constIv = MakeBytes(16, 55)
+	let cbcsSinf = BuildSinfBoxBytes("avc1", "cbcs", 0x00010000, "", 1u8, 1u8, 9u8, 1u8, 0u8, kid0, constIv)
+	let parsedCbcs = match ParseMp4SinfBox(cbcsSinf.AsSlice()[8..cbcsSinf.Len()], 1, "encv", limits) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	match parsedCbcs.tenc {
+		.Some(te) => AssertBytesEq(t, te.defaultConstantIv.AsSlice(), constIv.AsSlice(), "cbcs constIv")
+		.None => t.Fail("missing cbcs tenc")
+	}
+
+	// 4. Adversarial CENC truncation & bomb tests.
+	// Truncated pssh
+	for sz in [0, 4, 20, 23] {
+		match ParseMp4PsshBox(psshBox.AsSlice()[8..8 + sz], limits) {
+			.Ok(_) => t.Fail("truncated pssh len=${sz} must fail")
+			.Err(_) => {}
+		}
+	}
+	// Truncated senc & huge senc sample_count bomb
+	for sz in [0, 4, 7, 12] {
+		if 8 + sz < sencBox.Len() {
+			match ParseMp4SencBox(sencBox.AsSlice()[8..8 + sz], 1, 8, limits) {
+				.Ok(_) => t.Fail("truncated senc len=${sz} must fail")
+				.Err(_) => {}
+			}
+		}
+	}
+	var sencBomb: List[U8] = []
+	PushU32BE(var sencBomb, 2) // flags=subsamples
+	PushU32BE(var sencBomb, 0x7FFFFFFF) // huge sample_count
+	match ParseMp4SencBox(sencBomb.AsSlice(), 1, 8, limits) {
+		.Ok(_) => t.Fail("senc huge sample_count bomb must fail")
+		.Err(e) => ExpectErrKind(t, .Some(e.kind), .LimitExceeded, "senc sample_count bomb")
+	}
+	// Invalid tenc ivSize = 7
+	let badTencSinf = BuildSinfBoxBytes("avc1", "cenc", 0x00010000, "", 0u8, 0u8, 0u8, 1u8, 7u8, kid0, [])
+	match ParseMp4SinfBox(badTencSinf.AsSlice()[8..badTencSinf.Len()], 1, "encv", limits) {
+		.Ok(_) => t.Fail("invalid tenc ivSize=7 must fail")
+		.Err(e) => ExpectErrKind(t, .Some(e.kind), .InvalidFormat, "tenc invalid ivSize")
+	}
+}
+
+@Test
+fun TestBridgeCodecEndToEndAudioMp3Image(t: ^testing.Test) {
+	let limits = MediaLimits.Default()
+
+	// 1. Image bridge: RGBA -> YUV420p -> ToImage -> PNG & JPEG -> DecodeImageToFrame round-trip.
+	let vf = match VideoFrame.NewRgba(16, 12, limits) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	var y: I64 = 0
+	for y < 12 {
+		var x: I64 = 0
+		for x < 16 {
+			let off = (y * 16 + x) * 4
+			vf.data[off] = (32 + x * 12) as U8
+			vf.data[off + 1] = (40 + y * 15) as U8
+			vf.data[off + 2] = 180u8
+			vf.data[off + 3] = 255u8
+			x += 1
+		}
+		y += 1
+	}
+	let pngBytes = match EncodeFramePng(vf) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let fromPng = match DecodeImageToFrame(pngBytes.AsSlice(), 100, limits) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(fromPng.width, 16, "png bridge width")
+	t.Equal(fromPng.height, 12, "png bridge height")
+	t.Equal(fromPng.pts, 100, "png bridge pts")
+	AssertBytesEq(t, fromPng.data.AsSlice(), vf.data.AsSlice(), "png bridge pixel-exact")
+
+	let jpgBytes = match EncodeFrameJpeg(vf, 90) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let fromJpg = match DecodeImageToFrame(jpgBytes.AsSlice(), 200, limits) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(fromJpg.width, 16, "jpeg bridge width")
+	t.Equal(fromJpg.height, 12, "jpeg bridge height")
+
+	// 2. Audio bridge: synthesize stereo PCM AudioBuffer -> WAV MediaPacket -> fMP4 mux/demux -> AudioBuffer!
+	let pcmSamples: List[F64] = List[F64].WithCapacity(256)
+	var si: I64 = 0
+	for si < 128 {
+		let vL = (si as F64 - 64.0) / 128.0
+		let vR = (64.0 - si as F64) / 128.0
+		pcmSamples.Push(vL)
+		pcmSamples.Push(vR)
+		si += 1
+	}
+	let audioBuf = audio.AudioBuffer{ sampleRate: 44100; channels: 2; samples: pcmSamples }
+	let wavPkt = match AudioBufferToWavPacket(audioBuf, 1, 0) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let audioTrack = MediaTrack{
+		id: 1
+		kind: .Audio
+		codecTag: "lpcm"
+		timebaseNum: 1
+		timebaseDen: 44100
+		sampleRate: 44100
+		channels: 2
+	}
+	let wavFmp4 = match MuxFmp4([audioTrack], [Fmp4FragmentSpec{ sequenceNumber: 1; packets: [wavPkt] }], limits) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	var audioDmx = match Demuxer.Open(wavFmp4.AsSlice()) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let demuxWavPkt = match audioDmx.NextPacket() {
+		.Ok(opt) => match opt {
+			.Some(p) => p
+			.None => {
+				t.Fail("missing demuxed wav packet")
+				return
+			}
+		}
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let decodedAudio = match AudioPacketToAudioBuffer(demuxWavPkt) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(decodedAudio.sampleRate, 44100, "audio round-trip sr")
+	t.Equal(decodedAudio.channels, 2, "audio round-trip ch")
+	t.Equal(decodedAudio.samples.Len(), 256, "audio round-trip sample count")
+	let diff0 = decodedAudio.samples[0] - pcmSamples[0]
+	t.Assert(diff0 > -0.002 && diff0 < 0.002, "audio PCM sample 0 accuracy")
+
+	// 3. MP3 bridge: valid MPEG-1 Layer III 128kbps 44100Hz Stereo frame -> Mp3TrackFromBytes -> fMP4 -> DecodeMp3Packet!
+	let mp3Frame = AllocZeroBytes(417)
+	mp3Frame[0] = 0xFFu8
+	mp3Frame[1] = 0xFBu8 // MPEG-1 Layer III, no CRC
+	mp3Frame[2] = 0x90u8 // 128 kbps, 44100 Hz, no padding
+	mp3Frame[3] = 0x00u8 // Stereo
+
+	let mp3Track = match Mp3TrackFromBytes(2, mp3Frame.AsSlice()) {
+		.Ok(tr) => tr
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(mp3Track.sampleRate, 44100, "mp3 track sampleRate")
+	t.Equal(mp3Track.channels, 2, "mp3 track channels")
+	t.Equal(mp3Track.codecTag, "mp3 ", "mp3 track codecTag")
+
+	let mp3Fmp4 = match MuxFmp4(
+		[mp3Track],
+		[
+			Fmp4FragmentSpec{
+				sequenceNumber: 1
+				packets: [
+					MediaPacket{
+						trackId: 2
+						pts: 0
+						dts: 0
+						duration: 1152
+						keyframe: true
+						data: mp3Frame
+					},
+				]
+			},
+		],
+		limits,
+	) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	var mp3Dmx = match Demuxer.Open(mp3Fmp4.AsSlice()) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let demuxMp3Pkt = match mp3Dmx.NextPacket() {
+		.Ok(opt) => match opt {
+			.Some(p) => p
+			.None => {
+				t.Fail("missing demuxed mp3 packet")
+				return
+			}
+		}
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let decodedMp3 = match DecodeMp3Packet(demuxMp3Pkt) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(decodedMp3.sampleRate, 44100, "decoded mp3 sr")
+	t.Equal(decodedMp3.channels, 2, "decoded mp3 ch")
+	t.Equal(audio.FrameCount(decodedMp3), 1152, "decoded mp3 1152 PCM frames")
+}

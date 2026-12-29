@@ -1,0 +1,791 @@
+//! Fragmented MP4 (fMP4 / ISO 14496-12 CMAF/DASH) box parsers (`mvex`/`trex`, `moof`/`mfhd`/
+//! `traf`/`tfhd`/`tfdt`/`trun`/`mdat`) and round-trip fragmented muxer (100% pure safe Lin).
+
+const MP4_MAX_I64: I64 = 9223372036854775807
+const MP4_SAMPLE_FLAG_NON_SYNC: I64 = 0x00010000
+
+/// Parsed `trex` (Track Extends Box) default values stored inside `moov -> mvex`.
+pub struct Mp4TrexDefaults {
+	pub trackId: I32
+	pub defaultSampleDescIndex: I64
+	pub defaultSampleDuration: I64
+	pub defaultSampleSize: I64
+	pub defaultSampleFlags: I64
+}
+
+/// Parsed `tfhd` (Track Fragment Header Box) metadata inside `moof -> traf`.
+struct Mp4TfhdBox {
+	trackId: I32
+	hasBaseDataOffset: Bool
+	baseDataOffset: I64
+	defaultBaseIsMoof: Bool
+	hasDefaultDuration: Bool
+	defaultDuration: I64
+	hasDefaultSize: Bool
+	defaultSize: I64
+	hasDefaultFlags: Bool
+	defaultFlags: I64
+	durationIsEmpty: Bool
+}
+
+/// One media fragment specification passed to `MuxFmp4` or `MuxFmp4MediaSegment`.
+pub struct Fmp4FragmentSpec {
+	pub sequenceNumber: I64 = 1
+	pub packets: List[MediaPacket]
+}
+
+fun DefaultTfhd() -> Mp4TfhdBox {
+	Mp4TfhdBox{
+		trackId: 0
+		hasBaseDataOffset: false
+		baseDataOffset: 0
+		defaultBaseIsMoof: false
+		hasDefaultDuration: false
+		defaultDuration: 0
+		hasDefaultSize: false
+		defaultSize: 0
+		hasDefaultFlags: false
+		defaultFlags: 0
+		durationIsEmpty: false
+	}
+}
+
+/// Overflow-safe checked addition of signed `dts` and signed `ctsOffset` rejecting negative/overflow PTS bombs.
+fun CheckedPtsFromDtsCts(dts: I64, ctsOff: I64, off: I64) -> I64 ! MediaError {
+	if ctsOff > 0 {
+		if dts > MP4_MAX_I64 - ctsOff {
+			return .Err(ErrAt(.CorruptStream, "MP4 PTS overflows I64", off))
+		}
+	} else if ctsOff < 0 {
+		if dts < -MP4_MAX_I64 - 1 - ctsOff {
+			return .Err(ErrAt(.CorruptStream, "MP4 PTS underflows I64", off))
+		}
+	}
+	let pts = dts + ctsOff
+	if pts < 0 {
+		return .Err(ErrAt(.CorruptStream, "MP4 negative PTS rejected (CTS bomb)", off))
+	}
+	.Ok(pts)
+}
+
+/// Overflow-safe checked addition of non-negative `curDts` and `dur`.
+fun CheckedAddDts(curDts: I64, dur: I64, off: I64) -> I64 ! MediaError {
+	if dur < 0 || curDts > MP4_MAX_I64 - dur {
+		return .Err(ErrAt(.CorruptStream, "MP4 DTS overflows I64", off))
+	}
+	.Ok(curDts + dur)
+}
+
+/// Parses a `trex` FullBox payload (`moov -> mvex -> trex`).
+fun ParseMp4Trex(data: Slice[U8], start: I64, end: I64) -> Mp4TrexDefaults ! MediaError {
+	if end - start < 24 {
+		return .Err(ErrAt(.Truncated, "MP4 trex box truncated", start))
+	}
+	let version = data[start] as I64
+	if version != 0 {
+		return .Err(ErrAt(.UnsupportedFeature, "unsupported MP4 trex version", start))
+	}
+	.Ok(Mp4TrexDefaults{
+		trackId: ReadU32BE(data, start + 4) as I32
+		defaultSampleDescIndex: ReadU32BE(data, start + 8)
+		defaultSampleDuration: ReadU32BE(data, start + 12)
+		defaultSampleSize: ReadU32BE(data, start + 16)
+		defaultSampleFlags: ReadU32BE(data, start + 20)
+	})
+}
+
+/// Parses an `mfhd` FullBox payload (`moof -> mfhd`) and returns `sequence_number`.
+fun ParseMp4Mfhd(data: Slice[U8], start: I64, end: I64) -> I64 ! MediaError {
+	if end - start < 8 {
+		return .Err(ErrAt(.Truncated, "MP4 mfhd box truncated", start))
+	}
+	let version = data[start] as I64
+	if version != 0 {
+		return .Err(ErrAt(.UnsupportedFeature, "unsupported MP4 mfhd version", start))
+	}
+	.Ok(ReadU32BE(data, start + 4))
+}
+
+/// Parses a `tfhd` FullBox payload (`moof -> traf -> tfhd`).
+fun ParseMp4Tfhd(data: Slice[U8], start: I64, end: I64) -> Mp4TfhdBox ! MediaError {
+	if end - start < 8 {
+		return .Err(ErrAt(.Truncated, "MP4 tfhd box truncated", start))
+	}
+	let version = data[start] as I64
+	if version != 0 {
+		return .Err(ErrAt(.UnsupportedFeature, "unsupported MP4 tfhd version", start))
+	}
+	let flags = ReadU24BE(data, start + 1)
+	var tfhd = DefaultTfhd()
+	tfhd.trackId = ReadU32BE(data, start + 4) as I32
+	tfhd.durationIsEmpty = (flags & 0x010000) != 0
+	tfhd.defaultBaseIsMoof = (flags & 0x020000) != 0
+	var cur = start + 8
+	if (flags & 0x000001) != 0 {
+		if end - cur < 8 {
+			return .Err(ErrAt(.Truncated, "MP4 tfhd base_data_offset truncated", cur))
+		}
+		let v = ReadU64BE(data, cur)
+		if v > MP4_MAX_I64 as U64 {
+			return .Err(ErrAt(.InvalidFormat, "MP4 tfhd base_data_offset overflows I64", cur))
+		}
+		tfhd.hasBaseDataOffset = true
+		tfhd.baseDataOffset = v as I64
+		cur += 8
+	}
+	if (flags & 0x000002) != 0 {
+		if end - cur < 4 {
+			return .Err(ErrAt(.Truncated, "MP4 tfhd sample_description_index truncated", cur))
+		}
+		cur += 4
+	}
+	if (flags & 0x000008) != 0 {
+		if end - cur < 4 {
+			return .Err(ErrAt(.Truncated, "MP4 tfhd default_sample_duration truncated", cur))
+		}
+		tfhd.hasDefaultDuration = true
+		tfhd.defaultDuration = ReadU32BE(data, cur)
+		cur += 4
+	}
+	if (flags & 0x000010) != 0 {
+		if end - cur < 4 {
+			return .Err(ErrAt(.Truncated, "MP4 tfhd default_sample_size truncated", cur))
+		}
+		tfhd.hasDefaultSize = true
+		tfhd.defaultSize = ReadU32BE(data, cur)
+		cur += 4
+	}
+	if (flags & 0x000020) != 0 {
+		if end - cur < 4 {
+			return .Err(ErrAt(.Truncated, "MP4 tfhd default_sample_flags truncated", cur))
+		}
+		tfhd.hasDefaultFlags = true
+		tfhd.defaultFlags = ReadU32BE(data, cur)
+		cur += 4
+	}
+	.Ok(tfhd)
+}
+
+/// Parses a `tfdt` FullBox payload (`v0` 32-bit or `v1` 64-bit `baseMediaDecodeTime`).
+fun ParseMp4Tfdt(data: Slice[U8], start: I64, end: I64) -> I64 ! MediaError {
+	if end - start < 8 {
+		return .Err(ErrAt(.Truncated, "MP4 tfdt box truncated", start))
+	}
+	let version = data[start] as I64
+	if version == 0 {
+		return .Ok(ReadU32BE(data, start + 4))
+	}
+	if version == 1 {
+		if end - start < 12 {
+			return .Err(ErrAt(.Truncated, "MP4 tfdt v1 box truncated", start))
+		}
+		let v = ReadU64BE(data, start + 4)
+		if v > MP4_MAX_I64 as U64 {
+			return .Err(ErrAt(.CorruptStream, "MP4 tfdt v1 baseMediaDecodeTime overflows I64", start))
+		}
+		return .Ok(v as I64)
+	}
+	.Err(ErrAt(.UnsupportedFeature, "unsupported MP4 tfdt version", start))
+}
+
+fun LookupTrex(trexList: List[Mp4TrexDefaults], trackId: I32) -> ?Mp4TrexDefaults {
+	var i: I64 = 0
+	for i < trexList.Len() {
+		if trexList[i].trackId == trackId {
+			return .Some(trexList[i])
+		}
+		i += 1
+	}
+	.None
+}
+
+/// Parses a `trun` FullBox payload and appends validated `Mp4PacketRef`s.
+fun ParseMp4TrunIntoPackets(
+	data: Slice[U8],
+	start: I64,
+	end: I64,
+	dataLen: I64,
+	moofStartOff: I64,
+	tfhd: Mp4TfhdBox,
+	trexOpt: ?Mp4TrexDefaults,
+	var curDts: I64,
+	var curDataOff: I64,
+	limits: MediaLimits,
+	var outPackets: List[Mp4PacketRef],
+) -> struct(I64, I64) ! MediaError {
+	if end - start < 8 {
+		return .Err(ErrAt(.Truncated, "MP4 trun box truncated", start))
+	}
+	let version = data[start] as I64
+	if version > 1 {
+		return .Err(ErrAt(.UnsupportedFeature, "unsupported MP4 trun version", start))
+	}
+	let flags = ReadU24BE(data, start + 1)
+	let sampleCount = ReadU32BE(data, start + 4)
+	if sampleCount > limits.maxPackets || sampleCount > limits.maxPackets - outPackets.Len() {
+		return .Err(ErrAt(.LimitExceeded, "MP4 trun sample_count exceeds maxPackets", start))
+	}
+
+	var cur = start + 8
+	let hasDataOffset = (flags & 0x000001) != 0
+	let hasFirstFlags = (flags & 0x000004) != 0
+	let hasDur = (flags & 0x000100) != 0
+	let hasSize = (flags & 0x000200) != 0
+	let hasFlags = (flags & 0x000400) != 0
+	let hasCts = (flags & 0x000800) != 0
+
+	var dataOffset: I64 = 0
+	if hasDataOffset {
+		if end - cur < 4 {
+			return .Err(ErrAt(.Truncated, "MP4 trun data_offset truncated", cur))
+		}
+		dataOffset = ReadI32BE(data, cur)
+		cur += 4
+	}
+	var firstFlags: I64 = 0
+	if hasFirstFlags {
+		if end - cur < 4 {
+			return .Err(ErrAt(.Truncated, "MP4 trun first_sample_flags truncated", cur))
+		}
+		firstFlags = ReadU32BE(data, cur)
+		cur += 4
+	}
+
+	var entryStride: I64 = 0
+	if hasDur {
+		entryStride += 4
+	}
+	if hasSize {
+		entryStride += 4
+	}
+	if hasFlags {
+		entryStride += 4
+	}
+	if hasCts {
+		entryStride += 4
+	}
+	if entryStride > 0 && sampleCount > (end - cur) / entryStride {
+		return .Err(ErrAt(.Truncated, "MP4 trun entries exceed box payload", cur))
+	}
+
+	let baseOff = if tfhd.hasBaseDataOffset {
+		tfhd.baseDataOffset
+	} else {
+		moofStartOff
+	}
+	var sampleOff = curDataOff
+	if hasDataOffset {
+		if dataOffset > 0 && baseOff > MP4_MAX_I64 - dataOffset {
+			return .Err(ErrAt(.CorruptStream, "MP4 trun data_offset overflows I64", start))
+		}
+		sampleOff = baseOff + dataOffset
+	} else if sampleOff < 0 {
+		sampleOff = baseOff
+	}
+
+	let trexDur: I64 = match trexOpt {
+		.Some(t) => t.defaultSampleDuration
+		.None => 0
+	}
+	let trexSize: I64 = match trexOpt {
+		.Some(t) => t.defaultSampleSize
+		.None => 0
+	}
+	let trexFlags: I64 = match trexOpt {
+		.Some(t) => t.defaultSampleFlags
+		.None => 0
+	}
+	let defDur = if tfhd.hasDefaultDuration {
+		tfhd.defaultDuration
+	} else {
+		trexDur
+	}
+	let defSize = if tfhd.hasDefaultSize {
+		tfhd.defaultSize
+	} else {
+		trexSize
+	}
+	let defFlags = if tfhd.hasDefaultFlags {
+		tfhd.defaultFlags
+	} else {
+		trexFlags
+	}
+
+	outPackets.Reserve(sampleCount)
+	var i: I64 = 0
+	for i < sampleCount {
+		var dur = defDur
+		if hasDur {
+			dur = ReadU32BE(data, cur)
+			cur += 4
+		}
+		var sz = defSize
+		if hasSize {
+			sz = ReadU32BE(data, cur)
+			cur += 4
+		}
+		var sFlags = defFlags
+		if hasFlags {
+			sFlags = ReadU32BE(data, cur)
+			cur += 4
+		} else if i == 0 && hasFirstFlags {
+			sFlags = firstFlags
+		}
+		var ctsOff: I64 = 0
+		if hasCts {
+			if version == 1 {
+				let raw = ReadI32BE(data, cur)
+				if raw == -2147483648 {
+					return .Err(ErrAt(.CorruptStream, "MP4 trun v1 CTS offset I32_MIN bomb rejected", cur))
+				}
+				ctsOff = raw
+			} else {
+				let rawU = ReadU32BE(data, cur)
+				if rawU >= 2147483648 {
+					return .Err(ErrAt(.CorruptStream, "MP4 trun v0 unsigned CTS bomb rejected", cur))
+				}
+				ctsOff = rawU
+			}
+			cur += 4
+		}
+
+		if sz < 0 || sz > limits.maxPacketBytes {
+			return .Err(ErrAt(.LimitExceeded, "MP4 trun sample size exceeds maxPacketBytes", start))
+		}
+		if sampleOff < 0 || sampleOff > dataLen || sz > dataLen - sampleOff {
+			return .Err(ErrAt(.Truncated, "MP4 trun sample payload extends past end of file", sampleOff))
+		}
+		let pts = match CheckedPtsFromDtsCts(curDts, ctsOff, start) {
+			.Ok(p) => p
+			.Err(e) => return .Err(e)
+		}
+		let kf = (sFlags & MP4_SAMPLE_FLAG_NON_SYNC) == 0
+		outPackets.Push(Mp4PacketRef{
+			trackId: tfhd.trackId
+			dataOff: sampleOff
+			dataLen: sz
+			pts: pts
+			dts: curDts
+			duration: dur
+			keyframe: kf
+		})
+		curDts = match CheckedAddDts(curDts, dur, start) {
+			.Ok(nextDts) => nextDts
+			.Err(e) => return .Err(e)
+		}
+		sampleOff += sz
+		i += 1
+	}
+	.Ok(.(curDts, sampleOff))
+}
+
+/// Writes an fMP4 initialization segment (`ftyp` + `moov` containing empty `stbl` + `mvex`/`trex`).
+pub fun MuxFmp4InitSegment(tracks: List[MediaTrack], limits: MediaLimits) -> List[U8] ! MediaError {
+	match limits.Validate() {
+		.Ok(_) => {}
+		.Err(e) => return .Err(e)
+	}
+	if tracks.Len() == 0 {
+		return .Err(ErrNew(.InvalidArgument, "fMP4 init segment requires at least one track"))
+	}
+	if tracks.Len() > limits.maxTracks {
+		return .Err(ErrNew(.LimitExceeded, "track count exceeds maxTracks"))
+	}
+	var out: List[U8] = List[U8].WithCapacity(512 + tracks.Len() * 256)
+
+	// ftyp box with iso5/dash brands for fragmented MP4.
+	let ftyp = BeginMp4Box(var out, "ftyp")
+	PushFourCC(var out, "iso5")
+	PushU32BE(var out, 512)
+	PushFourCC(var out, "isom")
+	PushFourCC(var out, "iso5")
+	PushFourCC(var out, "dash")
+	PushFourCC(var out, "mp41")
+	EndMp4Box(var out, ftyp)
+
+	let moov = BeginMp4Box(var out, "moov")
+	let mvhd = BeginMp4Box(var out, "mvhd")
+	PushU32BE(var out, 0)
+	PushU32BE(var out, 0)
+	PushU32BE(var out, 0)
+	PushU32BE(var out, 1000)
+	PushU32BE(var out, 0) // duration = 0 in fragmented init segment
+	PushU32BE(var out, 0x00010000)
+	PushU16BE(var out, 0x0100)
+	var z: I64 = 0
+	for z < 10 {
+		out.Push(0u8)
+		z += 1
+	}
+	PushU32BE(var out, 0x00010000)
+	PushU32BE(var out, 0)
+	PushU32BE(var out, 0)
+	PushU32BE(var out, 0)
+	PushU32BE(var out, 0x00010000)
+	PushU32BE(var out, 0)
+	PushU32BE(var out, 0)
+	PushU32BE(var out, 0)
+	PushU32BE(var out, 0x40000000)
+	z = 0
+	for z < 24 {
+		out.Push(0u8)
+		z += 1
+	}
+	PushU32BE(var out, tracks.Len() + 1)
+	EndMp4Box(var out, mvhd)
+
+	var tIdx: I64 = 0
+	for tIdx < tracks.Len() {
+		let tr = tracks[tIdx]
+		let timescale = if tr.timebaseDen > 0 {
+			tr.timebaseDen
+		} else {
+			1000
+		}
+		let trak = BeginMp4Box(var out, "trak")
+		let tkhd = BeginMp4Box(var out, "tkhd")
+		PushU32BE(var out, 3)
+		PushU32BE(var out, 0)
+		PushU32BE(var out, 0)
+		PushU32BE(var out, tr.id as I64)
+		PushU32BE(var out, 0)
+		PushU32BE(var out, 0)
+		PushU32BE(var out, 0)
+		PushU32BE(var out, 0)
+		PushU16BE(var out, 0)
+		PushU16BE(var out, 0)
+		PushU16BE(var out, match tr.kind {
+			.Audio => 0x0100
+			_ => 0
+		})
+		PushU16BE(var out, 0)
+		PushU32BE(var out, 0x00010000)
+		PushU32BE(var out, 0)
+		PushU32BE(var out, 0)
+		PushU32BE(var out, 0)
+		PushU32BE(var out, 0x00010000)
+		PushU32BE(var out, 0)
+		PushU32BE(var out, 0)
+		PushU32BE(var out, 0)
+		PushU32BE(var out, 0x40000000)
+		PushU32BE(var out, tr.width << 16)
+		PushU32BE(var out, tr.height << 16)
+		EndMp4Box(var out, tkhd)
+
+		let mdia = BeginMp4Box(var out, "mdia")
+		let mdhd = BeginMp4Box(var out, "mdhd")
+		PushU32BE(var out, 0)
+		PushU32BE(var out, 0)
+		PushU32BE(var out, 0)
+		PushU32BE(var out, timescale)
+		PushU32BE(var out, 0)
+		PushU16BE(var out, 0x55C4)
+		PushU16BE(var out, 0)
+		EndMp4Box(var out, mdhd)
+
+		let hdlr = BeginMp4Box(var out, "hdlr")
+		PushU32BE(var out, 0)
+		PushU32BE(var out, 0)
+		let hTag = match tr.kind {
+			.Video => "vide"
+			.Audio => "soun"
+			.Subtitle => "subt"
+			.Data => "meta"
+		}
+		PushFourCC(var out, hTag)
+		PushU32BE(var out, 0)
+		PushU32BE(var out, 0)
+		PushU32BE(var out, 0)
+		out.Push(0u8)
+		EndMp4Box(var out, hdlr)
+
+		let minf = BeginMp4Box(var out, "minf")
+		let stbl = BeginMp4Box(var out, "stbl")
+
+		let stsd = BeginMp4Box(var out, "stsd")
+		PushU32BE(var out, 0)
+		PushU32BE(var out, 1)
+		let tag = if tr.codecTag.Len() > 0 {
+			tr.codecTag
+		} else {
+			match tr.kind {
+				.Video => "avc1"
+				.Audio => "mp4a"
+				_ => "data"
+			}
+		}
+		let entry = BeginMp4Box(var out, tag)
+		z = 0
+		for z < 6 {
+			out.Push(0u8)
+			z += 1
+		}
+		PushU16BE(var out, 1)
+		match tr.kind {
+			.Video => {
+				PushU16BE(var out, 0)
+				PushU16BE(var out, 0)
+				PushU32BE(var out, 0)
+				PushU32BE(var out, 0)
+				PushU32BE(var out, 0)
+				PushU16BE(var out, tr.width)
+				PushU16BE(var out, tr.height)
+				PushU32BE(var out, 0x00480000)
+				PushU32BE(var out, 0x00480000)
+				PushU32BE(var out, 0)
+				PushU16BE(var out, 1)
+				z = 0
+				for z < 32 {
+					out.Push(0u8)
+					z += 1
+				}
+				PushU16BE(var out, 0x0018)
+				PushU16BE(var out, 0xFFFF)
+				if tr.extraData.Len() > 0 {
+					out.AppendSlice(tr.extraData.AsSlice())
+				}
+			}
+			.Audio => {
+				PushU32BE(var out, 0)
+				PushU32BE(var out, 0)
+				PushU16BE(var out, if tr.channels > 0 { tr.channels } else { 2 })
+				PushU16BE(var out, 16)
+				PushU16BE(var out, 0)
+				PushU16BE(var out, 0)
+				PushU32BE(var out, (if tr.sampleRate > 0 {
+					tr.sampleRate
+				} else {
+					48000
+				}) << 16)
+			}
+			_ => {}
+		}
+		EndMp4Box(var out, entry)
+		EndMp4Box(var out, stsd)
+
+		// Empty sample tables required by ISO 14496-12 for fragmented init segments.
+		let stts = BeginMp4Box(var out, "stts")
+		PushU32BE(var out, 0)
+		PushU32BE(var out, 0)
+		EndMp4Box(var out, stts)
+
+		let stsc = BeginMp4Box(var out, "stsc")
+		PushU32BE(var out, 0)
+		PushU32BE(var out, 0)
+		EndMp4Box(var out, stsc)
+
+		let stsz = BeginMp4Box(var out, "stsz")
+		PushU32BE(var out, 0)
+		PushU32BE(var out, 0)
+		PushU32BE(var out, 0)
+		EndMp4Box(var out, stsz)
+
+		let stco = BeginMp4Box(var out, "stco")
+		PushU32BE(var out, 0)
+		PushU32BE(var out, 0)
+		EndMp4Box(var out, stco)
+
+		EndMp4Box(var out, stbl)
+		EndMp4Box(var out, minf)
+		EndMp4Box(var out, mdia)
+		EndMp4Box(var out, trak)
+		tIdx += 1
+	}
+
+	// mvex -> trex per track.
+	let mvex = BeginMp4Box(var out, "mvex")
+	tIdx = 0
+	for tIdx < tracks.Len() {
+		let tr = tracks[tIdx]
+		let trex = BeginMp4Box(var out, "trex")
+		PushU32BE(var out, 0) // version + flags
+		PushU32BE(var out, tr.id as I64)
+		PushU32BE(var out, 1) // default_sample_description_index
+		PushU32BE(var out, 0) // default_sample_duration
+		PushU32BE(var out, 0) // default_sample_size
+		PushU32BE(var out, 0) // default_sample_flags
+		EndMp4Box(var out, trex)
+		tIdx += 1
+	}
+	EndMp4Box(var out, mvex)
+	EndMp4Box(var out, moov)
+
+	if out.Len() > limits.maxInputBytes {
+		return .Err(ErrNew(.LimitExceeded, "fMP4 init segment exceeds maxInputBytes"))
+	}
+	.Ok(out)
+}
+
+/// Writes one fMP4 media segment (`moof` containing `mfhd` + `traf`/`tfhd`/`tfdt`/`trun` + `mdat`).
+pub fun MuxFmp4MediaSegment(
+	tracks: List[MediaTrack],
+	fragment: Fmp4FragmentSpec,
+	limits: MediaLimits,
+) -> List[U8] ! MediaError {
+	match limits.Validate() {
+		.Ok(_) => {}
+		.Err(e) => return .Err(e)
+	}
+	if fragment.packets.Len() > limits.maxPackets {
+		return .Err(ErrNew(.LimitExceeded, "fMP4 fragment packet count exceeds maxPackets"))
+	}
+	var estPayload: I64 = 0
+	var pi: I64 = 0
+	for pi < fragment.packets.Len() {
+		let plen = fragment.packets[pi].data.Len()
+		if plen > limits.maxPacketBytes {
+			return .Err(ErrNew(.LimitExceeded, "fMP4 packet exceeds maxPacketBytes"))
+		}
+		if estPayload > limits.maxInputBytes - plen {
+			return .Err(ErrNew(.LimitExceeded, "fMP4 media segment exceeds maxInputBytes"))
+		}
+		estPayload += plen
+		pi += 1
+	}
+
+	var out: List[U8] = List[U8].WithCapacity(256 + fragment.packets.Len() * 24 + estPayload)
+	let moofStart = BeginMp4Box(var out, "moof")
+	let mfhd = BeginMp4Box(var out, "mfhd")
+	PushU32BE(var out, 0)
+	PushU32BE(var out, if fragment.sequenceNumber > 0 {
+		fragment.sequenceNumber
+	} else {
+		1
+	})
+	EndMp4Box(var out, mfhd)
+
+	// Record where each traf's `trun.data_offset` field sits and its relative offset inside mdat payload.
+	let trunDataOffsetPatches: List[I64] = []
+	let trunMdatRelOffsets: List[I64] = []
+	let mdatPayloads: List[I64] = []
+	var relMdatCursor: I64 = 0
+
+	var tIdx: I64 = 0
+	for tIdx < tracks.Len() {
+		let tr = tracks[tIdx]
+		let sampleIdx: List[I64] = []
+		var needCts = false
+		var needSignedCts = false
+		var k: I64 = 0
+		for k < fragment.packets.Len() {
+			let pkt = fragment.packets[k]
+			if pkt.trackId == tr.id {
+				let diff = pkt.pts - pkt.dts
+				if diff < -2147483647 || diff > 2147483647 {
+					return .Err(ErrNew(.InvalidArgument, "fMP4 packet CTS offset out of signed 32-bit range"))
+				}
+				if diff != 0 {
+					needCts = true
+					if diff < 0 {
+						needSignedCts = true
+					}
+				}
+				sampleIdx.Push(k)
+			}
+			k += 1
+		}
+		if sampleIdx.Len() == 0 {
+			tIdx += 1
+			continue
+		}
+
+		let traf = BeginMp4Box(var out, "traf")
+		let tfhd = BeginMp4Box(var out, "tfhd")
+		// version=0, flags=0x020000 (default-base-is-moof)
+		PushU32BE(var out, 0x00020000)
+		PushU32BE(var out, tr.id as I64)
+		EndMp4Box(var out, tfhd)
+
+		let baseDts = fragment.packets[sampleIdx[0]].dts
+		if baseDts < 0 {
+			return .Err(ErrNew(.InvalidArgument, "fMP4 baseMediaDecodeTime must be non-negative"))
+		}
+		let tfdt = BeginMp4Box(var out, "tfdt")
+		PushU32BE(var out, 0x01000000) // version 1 (64-bit baseMediaDecodeTime)
+		PushU64BE(var out, baseDts)
+		EndMp4Box(var out, tfdt)
+
+		let trun = BeginMp4Box(var out, "trun")
+		let trunVer: I64 = if needSignedCts { 1 } else { 0 }
+		var trunFlags: I64 = 0x000001 | 0x000100 | 0x000200 | 0x000400 // data_offset + dur + size + flags
+		if needCts {
+			trunFlags = trunFlags | 0x000800
+		}
+		PushU32BE(var out, (trunVer << 24) | trunFlags)
+		PushU32BE(var out, sampleIdx.Len())
+		let dataOffPatchPos = out.Len()
+		PushU32BE(var out, 0) // patched once moof size is finalized
+		trunDataOffsetPatches.Push(dataOffPatchPos)
+		trunMdatRelOffsets.Push(relMdatCursor)
+
+		k = 0
+		for k < sampleIdx.Len() {
+			let idx = sampleIdx[k]
+			let pkt = fragment.packets[idx]
+			PushU32BE(var out, pkt.duration)
+			PushU32BE(var out, pkt.data.Len())
+			let sFlags: I64 = if pkt.keyframe { 0x02000000 } else { 0x01010000 }
+			PushU32BE(var out, sFlags)
+			if needCts {
+				let diff = pkt.pts - pkt.dts
+				PushU32BE(var out, diff & 0xFFFFFFFF)
+			}
+			mdatPayloads.Push(idx)
+			relMdatCursor += pkt.data.Len()
+			k += 1
+		}
+		EndMp4Box(var out, trun)
+		EndMp4Box(var out, traf)
+		tIdx += 1
+	}
+
+	EndMp4Box(var out, moofStart)
+	let moofSize = out.Len() - moofStart
+
+	// Patch each traf's `trun.data_offset` = moofSize + 8 (mdat box header) + relMdatOffset.
+	var p: I64 = 0
+	for p < trunDataOffsetPatches.Len() {
+		PutU32BE(var out, trunDataOffsetPatches[p], moofSize + 8 + trunMdatRelOffsets[p])
+		p += 1
+	}
+
+	let mdat = BeginMp4Box(var out, "mdat")
+	p = 0
+	for p < mdatPayloads.Len() {
+		out.AppendSlice(fragment.packets[mdatPayloads[p]].data.AsSlice())
+		p += 1
+	}
+	EndMp4Box(var out, mdat)
+
+	if out.Len() > limits.maxInputBytes {
+		return .Err(ErrNew(.LimitExceeded, "fMP4 media segment exceeds maxInputBytes"))
+	}
+	.Ok(out)
+}
+
+/// Muxes a complete fragmented MP4 (`ftyp` + `moov`/`mvex`/`trex` + sequence of `moof`/`mdat` fragments).
+pub fun MuxFmp4(
+	tracks: List[MediaTrack],
+	fragments: List[Fmp4FragmentSpec],
+	limits: MediaLimits,
+) -> List[U8] ! MediaError {
+	let initSeg = match MuxFmp4InitSegment(tracks, limits) {
+		.Ok(b) => b
+		.Err(e) => return .Err(e)
+	}
+	let out: List[U8] = List[U8].WithCapacity(initSeg.Len() + fragments.Len() * 256)
+	out.AppendSlice(initSeg.AsSlice())
+	var i: I64 = 0
+	for i < fragments.Len() {
+		let seg = match MuxFmp4MediaSegment(tracks, fragments[i], limits) {
+			.Ok(b) => b
+			.Err(e) => return .Err(e)
+		}
+		if seg.Len() > limits.maxInputBytes - out.Len() {
+			return .Err(ErrNew(.LimitExceeded, "total fMP4 output exceeds maxInputBytes"))
+		}
+		out.AppendSlice(seg.AsSlice())
+		i += 1
+	}
+	.Ok(out)
+}

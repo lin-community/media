@@ -5,7 +5,7 @@ Pure-Lin, zero-C, Sans-IO multimedia container demuxer/muxer and SIMD pixel pipe
 ## Features
 
 - **6 container formats (demux + mux round-trip)**:
-  - **MP4 / ISOBMFF** (`ftyp`, `moov`, `trak`, `mdia`, `minf`, `stbl`, `co64`, `stss`, `ctts`, `mdat`)
+  - **MP4 / fMP4 / ISOBMFF** (`ftyp`, `moov`, `trak`, `mdia`, `minf`, `stbl`, `co64`, `stss`, B-frame `ctts` v0/v1 with overflow/negative CTS bomb rejection, `mdat`, fragmented `mvex`/`trex` + `moof`/`mfhd`/`traf`/`tfhd`/`tfdt`/`trun` via `MuxFmp4`/`MuxFmp4InitSegment`/`MuxFmp4MediaSegment`, and CENC `sinf`/`frma`/`schm`/`schi`/`tenc`/`pssh`/`senc` metadata parsing via `Demuxer.OpenEncrypted` / `ParseMp4CencMetadata`)
   - **WebM / Matroska (EBML)** (VINT `1..=8`, `Segment`, `Tracks`, `Cluster`, `SimpleBlock`)
   - **FLV** (Audio / Video / ScriptData tags, 32-bit extended timestamps, AVC CTS)
   - **MPEG-TS** (188-byte sync `0x47`, 3-packet lock, PAT/PMT/PES, continuity counter)
@@ -14,7 +14,7 @@ Pure-Lin, zero-C, Sans-IO multimedia container demuxer/muxer and SIMD pixel pipe
 - **BT.601 limited-range color conversion & pixel filters** (architecture-isolated SIMD via `@file:When(BuildTarget.ARCH == .X86_64 / != .X86_64)`):
   - `Yuv420pToRgbaInto`, `RgbaToYuv420pInto`, `Nv12ToRgbaInto`
   - `ResizeRgbaBilinearInto`, `CropRgbaInto`, `OverlayRgbaInto`
-- **Codec bridges (`bridge_codec.lin`)**: seamless integration with `image`, `audio`, and `mp3` (`EncodeFramePng`, `EncodeFrameJpeg`, `DecodeImageToFrame`, `AudioBufferToWavPacket`, `Mp3TrackFromBytes`, `EncodeFramesToGif`, `EncodeFramesToApng`).
+- **Codec bridges (`bridge_codec.lin`)**: seamless integration with `image`, `audio`, and `mp3` (`EncodeFramePng`, `EncodeFrameJpeg`, `DecodeImageToFrame`, `AudioBufferToWavPacket`, `AudioPacketToAudioBuffer`, `Mp3TrackFromBytes`, `DecodeMp3Packet`, `EncodeFramesToGif`, `EncodeFramesToApng`).
 - **Pre-allocation security limits (`MediaLimits`)**: overflow-safe dimension/stride checks, explicit-stack box depth limits, VINT validation, TS adaptation field checks, and LZW dictionary bounds.
 
 ## Installation
@@ -75,7 +75,7 @@ Measured on `Lin 0.21.3` (`aarch64-macos`, `samples=5, warmup=50ms, time=200ms`,
 ## Known Limitations
 
 - Does not include software encoders or decoders for H.264 / H.265 / VP8 / VP9 / AV1; pair with `ffmpeg` for compressed video transcoding.
-- CENC / Widevine / FairPlay DRM decryption is unsupported (`MediaErrorKind.UnsupportedFeature`).
+- CENC / Widevine / FairPlay DRM box metadata (`sinf`/`frma`/`schm`/`schi`/`tenc`/`pssh`/`senc`) is parsed via `Demuxer.OpenEncrypted` and `ParseMp4CencMetadata`; cryptographic decryption itself is intentionally out of scope (clear `Demuxer.Open` rejects DRM streams with `MediaErrorKind.UnsupportedFeature`).
 - Color conversions default to BT.601 limited-range (`RGBA8888`, straight alpha).
 - `x86_64` uses 3-tier `AVX2` (`F32x8`/`U8x32`) / `SSE4.2` / scalar dispatch; non-`x86_64` targets (`aarch64`, `wasm32`, etc.) use fixed-point 2×2 chroma-sharing integer color kernels, `32.32` + 10-bit `I64` SWAR bilinear resize, and `U8x16` SIMD row copy.
 
