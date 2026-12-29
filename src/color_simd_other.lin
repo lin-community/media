@@ -1,47 +1,230 @@
-//! Non-x86_64 BT.601 fixed-point 2x2 chroma-sharing color conversion kernels.
+//! Non-x86_64 BT.601 `F32x4` NEON-accelerated 2x2 chroma-sharing color conversion kernels.
 @file:NoGC
 @file:When(BuildTarget.ARCH != .X86_64)
 
-import core.mem
+import core.simd
 
-// BT.601 limited-range YUV -> RGB fixed-point coefficients (Q8, >> 8).
-// c = (Y - 16) * 298 (kept signed before adding chroma so Y < 16 matches float reference).
-// r = (c + 409 * (V - 128) + 128) >> 8
-// g = (c - 100 * (U - 128) - 208 * (V - 128) + 128) >> 8
-// b = (c + 516 * (U - 128) + 128) >> 8
+const COLOR_IS_LE: Bool = BuildTarget.ARCH == .AArch64 || BuildTarget.ARCH == .Wasm32
 
-// BT.601 limited-range RGB -> YUV exact integer coefficients:
-// Y (Q16, >> 16): 16829*R + 33039*G + 6416*B + 32768 -> [16, 235]
-// U (Q18 on 2x2 sum, >> 18): -9714*sumR - 19071*sumG + 28784*sumB + 131072 -> [16, 240]
-// V (Q18 on 2x2 sum, >> 18):  28784*sumR - 24103*sumG - 4681*sumB + 131072 -> [16, 240]
-
+@Inline
 @NoGC
 fun ClampU8Shift8(v: I64) -> U8 {
-	let s = v >> 8
+	var s = v >> 8
 	if s < 0 {
-		return 0u8
+		s = 0
 	}
 	if s > 255 {
-		return 255u8
+		s = 255
 	}
 	s as U8
 }
 
+@Inline
 @NoGC
 fun RgbToYFixed(r: I64, g: I64, b: I64) -> U8 {
 	(((16829 * r + 33039 * g + 6416 * b + 32768) >> 16) + 16) as U8
 }
 
 @NoGC
-fun PackRgbaPairLE(c0: I64, c1: I64, rOff: I64, gOff: I64, bOff: I64) -> U64 {
-	let r0 = ClampU8Shift8(c0 + rOff) as U64
-	let g0 = ClampU8Shift8(c0 + gOff) as U64
-	let b0 = ClampU8Shift8(c0 + bOff) as U64
-	let r1 = ClampU8Shift8(c1 + rOff) as U64
-	let g1 = ClampU8Shift8(c1 + gOff) as U64
-	let b1 = ClampU8Shift8(c1 + bOff) as U64
-	r0 | (g0 << 8u64) | (b0 << 16u64) | (0xFFu64 << 24u64) | (r1 << 32u64) | (g1 << 40u64) |
-		(b1 << 48u64) | (0xFFu64 << 56u64)
+fun Yuv420pToRgbaPtr(
+	yBase: *U8,
+	uBase: *U8,
+	vBase: *U8,
+	dBase: *U8,
+	width: I64,
+	height: I64,
+	strideY: I64,
+	strideU: I64,
+	strideV: I64,
+	dstStride: I64,
+) {
+	// SAFETY: caller (`Yuv420pToRgbaKernel`) verified all plane bounds and strides for
+	// `[0, height) x [0, width)`; `*U32` stores only execute on little-endian targets when
+	// destination base pointer and stride are 4-byte aligned.
+	unsafe {
+		let halfH = height >> 1
+		let halfW = width >> 1
+		let hasOddW = (width & 1) != 0
+		let dstAligned4 = COLOR_IS_LE && ((dBase as USize) & (3 as USize)) == 0 as USize && (dstStride & 3) == 0
+
+		// Fold `-16.0 * 1.164 + 0.5 = -18.124` into `c = vY.Fma(cY, vCBase)` to eliminate `vY.Sub(v16)`.
+		let vCBase = simd.F32x4.Splat(-18.124 as F32)
+		let vZero = simd.F32x4.Zero()
+		let v255 = simd.F32x4.Splat(255.0 as F32)
+		let cY = simd.F32x4.Splat(1.164 as F32)
+		let kRv: F32 = 1.596 as F32
+		let kGu: F32 = -0.392 as F32
+		let kGv: F32 = -0.813 as F32
+		let kBu: F32 = 2.017 as F32
+		let kRBias: F32 = -204.288 as F32
+		let kGBias: F32 = 154.24 as F32
+		let kBBias: F32 = -258.176 as F32
+
+		var cy: I64 = 0
+		for cy < halfH {
+			let yRow0 = cy << 1
+			let y0Ptr = yBase + yRow0 * strideY
+			let y1Ptr = y0Ptr + strideY
+			let uPtr = uBase + cy * strideU
+			let vPtr = vBase + cy * strideV
+			let d0Ptr = dBase + yRow0 * dstStride
+			let d1Ptr = d0Ptr + dstStride
+			var cx: I64 = 0
+			if dstAligned4 {
+				let d0U32 = d0Ptr as *U32
+				let d1U32 = d1Ptr as *U32
+				for cx < halfW {
+					let u = *(uPtr + cx) as F32
+					let v = *(vPtr + cx) as F32
+					let x = cx << 1
+					let rAdd = kRv * v + kRBias
+					let gAdd = kGu * u + kGv * v + kGBias
+					let bAdd = kBu * u + kBBias
+
+					let vY = simd.F32x4{
+						x0: *(y0Ptr + x) as F32
+						x1: *(y0Ptr + x + 1) as F32
+						x2: *(y1Ptr + x) as F32
+						x3: *(y1Ptr + x + 1) as F32
+					}
+					let c = vY.Fma(cY, vCBase)
+					let r = c.Add(simd.F32x4{
+						x0: rAdd
+						x1: rAdd
+						x2: rAdd
+						x3: rAdd
+					})
+						.Max(vZero)
+						.Min(v255)
+					let g = c.Add(simd.F32x4{
+						x0: gAdd
+						x1: gAdd
+						x2: gAdd
+						x3: gAdd
+					})
+						.Max(vZero)
+						.Min(v255)
+					let b = c.Add(simd.F32x4{
+						x0: bAdd
+						x1: bAdd
+						x2: bAdd
+						x3: bAdd
+					})
+						.Max(vZero)
+						.Min(v255)
+
+					*(d0U32 + x) = (r.x0 as U32) | ((g.x0 as U32) << 8u32) | ((b.x0 as U32) << 16u32) | 0xFF000000u32
+					*(d0U32 + x + 1) = (r.x1 as U32) | ((g.x1 as U32) << 8u32) | ((b.x1 as U32) << 16u32) | 0xFF000000u32
+					*(d1U32 + x) = (r.x2 as U32) | ((g.x2 as U32) << 8u32) | ((b.x2 as U32) << 16u32) | 0xFF000000u32
+					*(d1U32 + x + 1) = (r.x3 as U32) | ((g.x3 as U32) << 8u32) | ((b.x3 as U32) << 16u32) | 0xFF000000u32
+					cx += 1
+				}
+			} else {
+				for cx < halfW {
+					let u = *(uPtr + cx) as F32
+					let v = *(vPtr + cx) as F32
+					let x = cx << 1
+					let o = cx << 3
+					let rAdd = kRv * v + kRBias
+					let gAdd = kGu * u + kGv * v + kGBias
+					let bAdd = kBu * u + kBBias
+
+					let vY = simd.F32x4{
+						x0: *(y0Ptr + x) as F32
+						x1: *(y0Ptr + x + 1) as F32
+						x2: *(y1Ptr + x) as F32
+						x3: *(y1Ptr + x + 1) as F32
+					}
+					let c = vY.Fma(cY, vCBase)
+					let r = c.Add(simd.F32x4{
+						x0: rAdd
+						x1: rAdd
+						x2: rAdd
+						x3: rAdd
+					})
+						.Max(vZero)
+						.Min(v255)
+					let g = c.Add(simd.F32x4{
+						x0: gAdd
+						x1: gAdd
+						x2: gAdd
+						x3: gAdd
+					})
+						.Max(vZero)
+						.Min(v255)
+					let b = c.Add(simd.F32x4{
+						x0: bAdd
+						x1: bAdd
+						x2: bAdd
+						x3: bAdd
+					})
+						.Max(vZero)
+						.Min(v255)
+
+					d0Ptr[o] = r.x0 as U8
+					d0Ptr[o + 1] = g.x0 as U8
+					d0Ptr[o + 2] = b.x0 as U8
+					d0Ptr[o + 3] = 255u8
+					d0Ptr[o + 4] = r.x1 as U8
+					d0Ptr[o + 5] = g.x1 as U8
+					d0Ptr[o + 6] = b.x1 as U8
+					d0Ptr[o + 7] = 255u8
+
+					d1Ptr[o] = r.x2 as U8
+					d1Ptr[o + 1] = g.x2 as U8
+					d1Ptr[o + 2] = b.x2 as U8
+					d1Ptr[o + 3] = 255u8
+					d1Ptr[o + 4] = r.x3 as U8
+					d1Ptr[o + 5] = g.x3 as U8
+					d1Ptr[o + 6] = b.x3 as U8
+					d1Ptr[o + 7] = 255u8
+					cx += 1
+				}
+			}
+			if hasOddW {
+				let x = halfW << 1
+				let o = x << 2
+				let u = uPtr[halfW] as I64 - 128
+				let v = vPtr[halfW] as I64 - 128
+				let rOff = 409 * v + 128
+				let gOff = -100 * u - 208 * v + 128
+				let bOff = 516 * u + 128
+
+				let c0 = (y0Ptr[x] as I64 - 16) * 298
+				d0Ptr[o] = ClampU8Shift8(c0 + rOff)
+				d0Ptr[o + 1] = ClampU8Shift8(c0 + gOff)
+				d0Ptr[o + 2] = ClampU8Shift8(c0 + bOff)
+				d0Ptr[o + 3] = 255u8
+
+				let c1 = (y1Ptr[x] as I64 - 16) * 298
+				d1Ptr[o] = ClampU8Shift8(c1 + rOff)
+				d1Ptr[o + 1] = ClampU8Shift8(c1 + gOff)
+				d1Ptr[o + 2] = ClampU8Shift8(c1 + bOff)
+				d1Ptr[o + 3] = 255u8
+			}
+			cy += 1
+		}
+		if (height & 1) != 0 {
+			let yRow = height - 1
+			let yPtr = yBase + yRow * strideY
+			let uPtr = uBase + halfH * strideU
+			let vPtr = vBase + halfH * strideV
+			let dPtr = dBase + yRow * dstStride
+			var x: I64 = 0
+			for x < width {
+				let hx = x >> 1
+				let u = uPtr[hx] as I64 - 128
+				let v = vPtr[hx] as I64 - 128
+				let c = (yPtr[x] as I64 - 16) * 298
+				let o = x << 2
+				dPtr[o] = ClampU8Shift8(c + 409 * v + 128)
+				dPtr[o + 1] = ClampU8Shift8(c - 100 * u - 208 * v + 128)
+				dPtr[o + 2] = ClampU8Shift8(c + 516 * u + 128)
+				dPtr[o + 3] = 255u8
+				x += 1
+			}
+		}
+	}
 }
 
 fun Yuv420pToRgbaKernel(
@@ -59,83 +242,121 @@ fun Yuv420pToRgbaKernel(
 	fixed (yPlane, uPlane, vPlane, dst) {
 		// SAFETY: outer caller verified all plane bounds and strides for [0, height) x [0, width).
 		unsafe {
-			let yBase = yPlane.AsPtr()
-			let uBase = uPlane.AsPtr()
-			let vBase = vPlane.AsPtr()
-			let dBase = dst.AsPtr()
-			let halfH = height >> 1
-			let halfW = width >> 1
-			let hasOddW = (width & 1) != 0
-			var cy: I64 = 0
-			for cy < halfH {
-				let yRow0 = cy << 1
-				let y0Ptr = yBase + yRow0 * strideY
-				let y1Ptr = y0Ptr + strideY
-				let uPtr = uBase + cy * strideU
-				let vPtr = vBase + cy * strideV
-				let d0Ptr = dBase + yRow0 * dstStride
-				let d1Ptr = d0Ptr + dstStride
-				var cx: I64 = 0
-				for cx < halfW {
-					let u = uPtr[cx] as I64 - 128
-					let v = vPtr[cx] as I64 - 128
-					let rOff = 409 * v + 128
-					let gOff = -100 * u - 208 * v + 128
-					let bOff = 516 * u + 128
-					let x = cx << 1
-					let o = cx << 3
+			Yuv420pToRgbaPtr(
+				yPlane.AsPtr(),
+				uPlane.AsPtr(),
+				vPlane.AsPtr(),
+				dst.AsPtr(),
+				width,
+				height,
+				strideY,
+				strideU,
+				strideV,
+				dstStride,
+			)
+		}
+	}
+}
 
-					let c00 = (y0Ptr[x] as I64 - 16) * 298
-					let c01 = (y0Ptr[x + 1] as I64 - 16) * 298
-					let c10 = (y1Ptr[x] as I64 - 16) * 298
-					let c11 = (y1Ptr[x + 1] as I64 - 16) * 298
-					mem.WriteUnaligned[U64]((d0Ptr + o) as *U64, PackRgbaPairLE(c00, c01, rOff, gOff, bOff))
-					mem.WriteUnaligned[U64]((d1Ptr + o) as *U64, PackRgbaPairLE(c10, c11, rOff, gOff, bOff))
+@NoGC
+fun RgbaToYuv420pPtr(
+	sBase: *U8,
+	yBase: *U8,
+	uBase: *U8,
+	vBase: *U8,
+	width: I64,
+	height: I64,
+	srcStride: I64,
+	strideY: I64,
+	strideU: I64,
+	strideV: I64,
+) {
+	// SAFETY: caller (`RgbaToYuv420pKernel`) verified all plane bounds and strides for
+	// `[0, height) x [0, width)`.
+	unsafe {
+		let halfH = height >> 1
+		let halfW = width >> 1
+		let hasOddW = (width & 1) != 0
 
-					cx += 1
+		let cYr = simd.F32x4.Splat(0.25678824 as F32)
+		let cYg = simd.F32x4.Splat(0.50412941 as F32)
+		let cYb = simd.F32x4.Splat(0.09790588 as F32)
+		let vYOff = simd.F32x4.Splat(16.5 as F32)
+
+		// Pre-divided by 4 for direct 2x2 vector Sum() chroma computation (BT.601 limited range).
+		let cUr: F32 = -0.03705575 as F32
+		let cUg: F32 = -0.07274825 as F32
+		let cUb: F32 = 0.109804 as F32
+		let cVr: F32 = 0.109804 as F32
+		let cVg: F32 = -0.091947 as F32
+		let cVb: F32 = -0.01785675 as F32
+		let uvOff: F32 = 128.5 as F32
+
+		var cy: I64 = 0
+		for cy < halfH {
+			let yRow0 = cy << 1
+			let s0Ptr = sBase + yRow0 * srcStride
+			let s1Ptr = s0Ptr + srcStride
+			let y0Ptr = yBase + yRow0 * strideY
+			let y1Ptr = y0Ptr + strideY
+			let uPtr = uBase + cy * strideU
+			let vPtr = vBase + cy * strideV
+			var cx: I64 = 0
+			for cx < halfW {
+				let p = cx << 3
+				let x = cx << 1
+				let p00 = s0Ptr + p
+				let p10 = s1Ptr + p
+
+				let vR = simd.F32x4{
+					x0: *p00 as F32
+					x1: *(p00 + 4) as F32
+					x2: *p10 as F32
+					x3: *(p10 + 4) as F32
 				}
-				if hasOddW {
-					let x = halfW << 1
-					let o = x << 2
-					let u = uPtr[halfW] as I64 - 128
-					let v = vPtr[halfW] as I64 - 128
-					let rOff = 409 * v + 128
-					let gOff = -100 * u - 208 * v + 128
-					let bOff = 516 * u + 128
-
-					let c0 = (y0Ptr[x] as I64 - 16) * 298
-					d0Ptr[o] = ClampU8Shift8(c0 + rOff)
-					d0Ptr[o + 1] = ClampU8Shift8(c0 + gOff)
-					d0Ptr[o + 2] = ClampU8Shift8(c0 + bOff)
-					d0Ptr[o + 3] = 255u8
-
-					let c1 = (y1Ptr[x] as I64 - 16) * 298
-					d1Ptr[o] = ClampU8Shift8(c1 + rOff)
-					d1Ptr[o + 1] = ClampU8Shift8(c1 + gOff)
-					d1Ptr[o + 2] = ClampU8Shift8(c1 + bOff)
-					d1Ptr[o + 3] = 255u8
+				let vG = simd.F32x4{
+					x0: *(p00 + 1) as F32
+					x1: *(p00 + 5) as F32
+					x2: *(p10 + 1) as F32
+					x3: *(p10 + 5) as F32
 				}
-				cy += 1
+				let vB = simd.F32x4{
+					x0: *(p00 + 2) as F32
+					x1: *(p00 + 6) as F32
+					x2: *(p10 + 2) as F32
+					x3: *(p10 + 6) as F32
+				}
+				let vY = vB.Fma(cYb, vG.Fma(cYg, vR.Fma(cYr, vYOff)))
+
+				*(y0Ptr + x) = vY.x0 as U8
+				*(y0Ptr + x + 1) = vY.x1 as U8
+				*(y1Ptr + x) = vY.x2 as U8
+				*(y1Ptr + x + 1) = vY.x3 as U8
+
+				let sr = vR.Sum()
+				let sg = vG.Sum()
+				let sb = vB.Sum()
+				*(uPtr + cx) = (cUr * sr + cUg * sg + cUb * sb + uvOff) as U8
+				*(vPtr + cx) = (cVr * sr + cVg * sg + cVb * sb + uvOff) as U8
+				cx += 1
 			}
-			if (height & 1) != 0 {
-				let yRow = height - 1
-				let yPtr = yBase + yRow * strideY
-				let uPtr = uBase + halfH * strideU
-				let vPtr = vBase + halfH * strideV
-				let dPtr = dBase + yRow * dstStride
-				var x: I64 = 0
-				for x < width {
-					let hx = x >> 1
-					let u = uPtr[hx] as I64 - 128
-					let v = vPtr[hx] as I64 - 128
-					let c = (yPtr[x] as I64 - 16) * 298
-					let o = x << 2
-					dPtr[o] = ClampU8Shift8(c + 409 * v + 128)
-					dPtr[o + 1] = ClampU8Shift8(c - 100 * u - 208 * v + 128)
-					dPtr[o + 2] = ClampU8Shift8(c + 516 * u + 128)
-					dPtr[o + 3] = 255u8
-					x += 1
-				}
+			if hasOddW {
+				let x = halfW << 1
+				let p = x << 2
+				y0Ptr[x] = RgbToYFixed(s0Ptr[p] as I64, s0Ptr[p + 1] as I64, s0Ptr[p + 2] as I64)
+				y1Ptr[x] = RgbToYFixed(s1Ptr[p] as I64, s1Ptr[p + 1] as I64, s1Ptr[p + 2] as I64)
+			}
+			cy += 1
+		}
+		if (height & 1) != 0 {
+			let yRow = height - 1
+			let sPtr = sBase + yRow * srcStride
+			let yPtr = yBase + yRow * strideY
+			var x: I64 = 0
+			for x < width {
+				let p = x << 2
+				yPtr[x] = RgbToYFixed(sPtr[p] as I64, sPtr[p + 1] as I64, sPtr[p + 2] as I64)
+				x += 1
 			}
 		}
 	}
@@ -156,71 +377,214 @@ fun RgbaToYuv420pKernel(
 	fixed (srcRgba, dstY, dstU, dstV) {
 		// SAFETY: outer caller verified all plane bounds and strides for [0, height) x [0, width).
 		unsafe {
-			let sBase = srcRgba.AsPtr()
-			let yBase = dstY.AsPtr()
-			let uBase = dstU.AsPtr()
-			let vBase = dstV.AsPtr()
-			let halfH = height >> 1
-			let halfW = width >> 1
-			let hasOddW = (width & 1) != 0
-			var cy: I64 = 0
-			for cy < halfH {
-				let yRow0 = cy << 1
-				let s0Ptr = sBase + yRow0 * srcStride
-				let s1Ptr = s0Ptr + srcStride
-				let y0Ptr = yBase + yRow0 * strideY
-				let y1Ptr = y0Ptr + strideY
-				let uPtr = uBase + cy * strideU
-				let vPtr = vBase + cy * strideV
-				var cx: I64 = 0
+			RgbaToYuv420pPtr(
+				srcRgba.AsPtr(),
+				dstY.AsPtr(),
+				dstU.AsPtr(),
+				dstV.AsPtr(),
+				width,
+				height,
+				srcStride,
+				strideY,
+				strideU,
+				strideV,
+			)
+		}
+	}
+}
+
+@NoGC
+fun Nv12ToRgbaPtr(
+	yBase: *U8,
+	uvBase: *U8,
+	dBase: *U8,
+	width: I64,
+	height: I64,
+	strideY: I64,
+	strideUv: I64,
+	dstStride: I64,
+) {
+	// SAFETY: caller (`Nv12ToRgbaKernel`) verified all plane bounds and strides for
+	// `[0, height) x [0, width)`; `*U32` stores only execute on little-endian targets when
+	// destination base pointer and stride are 4-byte aligned.
+	unsafe {
+		let halfH = height >> 1
+		let halfW = width >> 1
+		let hasOddW = (width & 1) != 0
+		let dstAligned4 = COLOR_IS_LE && ((dBase as USize) & (3 as USize)) == 0 as USize && (dstStride & 3) == 0
+
+		let vCBase = simd.F32x4.Splat(-18.124 as F32)
+		let vZero = simd.F32x4.Zero()
+		let v255 = simd.F32x4.Splat(255.0 as F32)
+		let cY = simd.F32x4.Splat(1.164 as F32)
+		let kRv: F32 = 1.596 as F32
+		let kGu: F32 = -0.392 as F32
+		let kGv: F32 = -0.813 as F32
+		let kBu: F32 = 2.017 as F32
+		let kRBias: F32 = -204.288 as F32
+		let kGBias: F32 = 154.24 as F32
+		let kBBias: F32 = -258.176 as F32
+
+		var cy: I64 = 0
+		for cy < halfH {
+			let yRow0 = cy << 1
+			let y0Ptr = yBase + yRow0 * strideY
+			let y1Ptr = y0Ptr + strideY
+			let uvPtr = uvBase + cy * strideUv
+			let d0Ptr = dBase + yRow0 * dstStride
+			let d1Ptr = d0Ptr + dstStride
+			var cx: I64 = 0
+			if dstAligned4 {
+				let d0U32 = d0Ptr as *U32
+				let d1U32 = d1Ptr as *U32
 				for cx < halfW {
-					let p = cx << 3
 					let x = cx << 1
+					let u = *(uvPtr + x) as F32
+					let v = *(uvPtr + x + 1) as F32
+					let rAdd = kRv * v + kRBias
+					let gAdd = kGu * u + kGv * v + kGBias
+					let bAdd = kBu * u + kBBias
 
-					let r00 = s0Ptr[p] as I64
-					let g00 = s0Ptr[p + 1] as I64
-					let b00 = s0Ptr[p + 2] as I64
-					let r01 = s0Ptr[p + 4] as I64
-					let g01 = s0Ptr[p + 5] as I64
-					let b01 = s0Ptr[p + 6] as I64
+					let vY = simd.F32x4{
+						x0: *(y0Ptr + x) as F32
+						x1: *(y0Ptr + x + 1) as F32
+						x2: *(y1Ptr + x) as F32
+						x3: *(y1Ptr + x + 1) as F32
+					}
+					let c = vY.Fma(cY, vCBase)
+					let r = c.Add(simd.F32x4{
+						x0: rAdd
+						x1: rAdd
+						x2: rAdd
+						x3: rAdd
+					})
+						.Max(vZero)
+						.Min(v255)
+					let g = c.Add(simd.F32x4{
+						x0: gAdd
+						x1: gAdd
+						x2: gAdd
+						x3: gAdd
+					})
+						.Max(vZero)
+						.Min(v255)
+					let b = c.Add(simd.F32x4{
+						x0: bAdd
+						x1: bAdd
+						x2: bAdd
+						x3: bAdd
+					})
+						.Max(vZero)
+						.Min(v255)
 
-					let r10 = s1Ptr[p] as I64
-					let g10 = s1Ptr[p + 1] as I64
-					let b10 = s1Ptr[p + 2] as I64
-					let r11 = s1Ptr[p + 4] as I64
-					let g11 = s1Ptr[p + 5] as I64
-					let b11 = s1Ptr[p + 6] as I64
-
-					y0Ptr[x] = RgbToYFixed(r00, g00, b00)
-					y0Ptr[x + 1] = RgbToYFixed(r01, g01, b01)
-					y1Ptr[x] = RgbToYFixed(r10, g10, b10)
-					y1Ptr[x + 1] = RgbToYFixed(r11, g11, b11)
-
-					let sr = r00 + r01 + r10 + r11
-					let sg = g00 + g01 + g10 + g11
-					let sb = b00 + b01 + b10 + b11
-					uPtr[cx] = (((-9714 * sr - 19071 * sg + 28784 * sb + 131072) >> 18) + 128) as U8
-					vPtr[cx] = (((28784 * sr - 24103 * sg - 4681 * sb + 131072) >> 18) + 128) as U8
+					*(d0U32 + x) = (r.x0 as U32) | ((g.x0 as U32) << 8u32) | ((b.x0 as U32) << 16u32) | 0xFF000000u32
+					*(d0U32 + x + 1) = (r.x1 as U32) | ((g.x1 as U32) << 8u32) | ((b.x1 as U32) << 16u32) | 0xFF000000u32
+					*(d1U32 + x) = (r.x2 as U32) | ((g.x2 as U32) << 8u32) | ((b.x2 as U32) << 16u32) | 0xFF000000u32
+					*(d1U32 + x + 1) = (r.x3 as U32) | ((g.x3 as U32) << 8u32) | ((b.x3 as U32) << 16u32) | 0xFF000000u32
 					cx += 1
 				}
-				if hasOddW {
-					let x = halfW << 1
-					let p = x << 2
-					y0Ptr[x] = RgbToYFixed(s0Ptr[p] as I64, s0Ptr[p + 1] as I64, s0Ptr[p + 2] as I64)
-					y1Ptr[x] = RgbToYFixed(s1Ptr[p] as I64, s1Ptr[p + 1] as I64, s1Ptr[p + 2] as I64)
+			} else {
+				for cx < halfW {
+					let x = cx << 1
+					let o = cx << 3
+					let u = *(uvPtr + x) as F32
+					let v = *(uvPtr + x + 1) as F32
+					let rAdd = kRv * v + kRBias
+					let gAdd = kGu * u + kGv * v + kGBias
+					let bAdd = kBu * u + kBBias
+
+					let vY = simd.F32x4{
+						x0: *(y0Ptr + x) as F32
+						x1: *(y0Ptr + x + 1) as F32
+						x2: *(y1Ptr + x) as F32
+						x3: *(y1Ptr + x + 1) as F32
+					}
+					let c = vY.Fma(cY, vCBase)
+					let r = c.Add(simd.F32x4{
+						x0: rAdd
+						x1: rAdd
+						x2: rAdd
+						x3: rAdd
+					})
+						.Max(vZero)
+						.Min(v255)
+					let g = c.Add(simd.F32x4{
+						x0: gAdd
+						x1: gAdd
+						x2: gAdd
+						x3: gAdd
+					})
+						.Max(vZero)
+						.Min(v255)
+					let b = c.Add(simd.F32x4{
+						x0: bAdd
+						x1: bAdd
+						x2: bAdd
+						x3: bAdd
+					})
+						.Max(vZero)
+						.Min(v255)
+
+					d0Ptr[o] = r.x0 as U8
+					d0Ptr[o + 1] = g.x0 as U8
+					d0Ptr[o + 2] = b.x0 as U8
+					d0Ptr[o + 3] = 255u8
+					d0Ptr[o + 4] = r.x1 as U8
+					d0Ptr[o + 5] = g.x1 as U8
+					d0Ptr[o + 6] = b.x1 as U8
+					d0Ptr[o + 7] = 255u8
+
+					d1Ptr[o] = r.x2 as U8
+					d1Ptr[o + 1] = g.x2 as U8
+					d1Ptr[o + 2] = b.x2 as U8
+					d1Ptr[o + 3] = 255u8
+					d1Ptr[o + 4] = r.x3 as U8
+					d1Ptr[o + 5] = g.x3 as U8
+					d1Ptr[o + 6] = b.x3 as U8
+					d1Ptr[o + 7] = 255u8
+					cx += 1
 				}
-				cy += 1
 			}
-			if (height & 1) != 0 {
-				let yRow = height - 1
-				let sPtr = sBase + yRow * srcStride
-				let yPtr = yBase + yRow * strideY
-				var x: I64 = 0
-				for x < width {
-					let p = x << 2
-					yPtr[x] = RgbToYFixed(sPtr[p] as I64, sPtr[p + 1] as I64, sPtr[p + 2] as I64)
-					x += 1
-				}
+			if hasOddW {
+				let x = halfW << 1
+				let o = x << 2
+				let u = uvPtr[x] as I64 - 128
+				let v = uvPtr[x + 1] as I64 - 128
+				let rOff = 409 * v + 128
+				let gOff = -100 * u - 208 * v + 128
+				let bOff = 516 * u + 128
+
+				let c0 = (y0Ptr[x] as I64 - 16) * 298
+				d0Ptr[o] = ClampU8Shift8(c0 + rOff)
+				d0Ptr[o + 1] = ClampU8Shift8(c0 + gOff)
+				d0Ptr[o + 2] = ClampU8Shift8(c0 + bOff)
+				d0Ptr[o + 3] = 255u8
+
+				let c1 = (y1Ptr[x] as I64 - 16) * 298
+				d1Ptr[o] = ClampU8Shift8(c1 + rOff)
+				d1Ptr[o + 1] = ClampU8Shift8(c1 + gOff)
+				d1Ptr[o + 2] = ClampU8Shift8(c1 + bOff)
+				d1Ptr[o + 3] = 255u8
+			}
+			cy += 1
+		}
+		if (height & 1) != 0 {
+			let yRow = height - 1
+			let yPtr = yBase + yRow * strideY
+			let uvPtr = uvBase + halfH * strideUv
+			let dPtr = dBase + yRow * dstStride
+			var x: I64 = 0
+			for x < width {
+				let uvOff = x & -2
+				let u = uvPtr[uvOff] as I64 - 128
+				let v = uvPtr[uvOff + 1] as I64 - 128
+				let c = (yPtr[x] as I64 - 16) * 298
+				let o = x << 2
+				dPtr[o] = ClampU8Shift8(c + 409 * v + 128)
+				dPtr[o + 1] = ClampU8Shift8(c - 100 * u - 208 * v + 128)
+				dPtr[o + 2] = ClampU8Shift8(c + 516 * u + 128)
+				dPtr[o + 3] = 255u8
+				x += 1
 			}
 		}
 	}
@@ -239,81 +603,7 @@ fun Nv12ToRgbaKernel(
 	fixed (yPlane, uvPlane, dst) {
 		// SAFETY: outer caller verified all plane bounds and strides for [0, height) x [0, width).
 		unsafe {
-			let yBase = yPlane.AsPtr()
-			let uvBase = uvPlane.AsPtr()
-			let dBase = dst.AsPtr()
-			let halfH = height >> 1
-			let halfW = width >> 1
-			let hasOddW = (width & 1) != 0
-			var cy: I64 = 0
-			for cy < halfH {
-				let yRow0 = cy << 1
-				let y0Ptr = yBase + yRow0 * strideY
-				let y1Ptr = y0Ptr + strideY
-				let uvPtr = uvBase + cy * strideUv
-				let d0Ptr = dBase + yRow0 * dstStride
-				let d1Ptr = d0Ptr + dstStride
-				var cx: I64 = 0
-				for cx < halfW {
-					let x = cx << 1
-					let o = cx << 3
-					let u = uvPtr[x] as I64 - 128
-					let v = uvPtr[x + 1] as I64 - 128
-					let rOff = 409 * v + 128
-					let gOff = -100 * u - 208 * v + 128
-					let bOff = 516 * u + 128
-
-					let c00 = (y0Ptr[x] as I64 - 16) * 298
-					let c01 = (y0Ptr[x + 1] as I64 - 16) * 298
-					let c10 = (y1Ptr[x] as I64 - 16) * 298
-					let c11 = (y1Ptr[x + 1] as I64 - 16) * 298
-					mem.WriteUnaligned[U64]((d0Ptr + o) as *U64, PackRgbaPairLE(c00, c01, rOff, gOff, bOff))
-					mem.WriteUnaligned[U64]((d1Ptr + o) as *U64, PackRgbaPairLE(c10, c11, rOff, gOff, bOff))
-
-					cx += 1
-				}
-				if hasOddW {
-					let x = halfW << 1
-					let o = x << 2
-					let u = uvPtr[x] as I64 - 128
-					let v = uvPtr[x + 1] as I64 - 128
-					let rOff = 409 * v + 128
-					let gOff = -100 * u - 208 * v + 128
-					let bOff = 516 * u + 128
-
-					let c0 = (y0Ptr[x] as I64 - 16) * 298
-					d0Ptr[o] = ClampU8Shift8(c0 + rOff)
-					d0Ptr[o + 1] = ClampU8Shift8(c0 + gOff)
-					d0Ptr[o + 2] = ClampU8Shift8(c0 + bOff)
-					d0Ptr[o + 3] = 255u8
-
-					let c1 = (y1Ptr[x] as I64 - 16) * 298
-					d1Ptr[o] = ClampU8Shift8(c1 + rOff)
-					d1Ptr[o + 1] = ClampU8Shift8(c1 + gOff)
-					d1Ptr[o + 2] = ClampU8Shift8(c1 + bOff)
-					d1Ptr[o + 3] = 255u8
-				}
-				cy += 1
-			}
-			if (height & 1) != 0 {
-				let yRow = height - 1
-				let yPtr = yBase + yRow * strideY
-				let uvPtr = uvBase + halfH * strideUv
-				let dPtr = dBase + yRow * dstStride
-				var x: I64 = 0
-				for x < width {
-					let uvOff = x & -2
-					let u = uvPtr[uvOff] as I64 - 128
-					let v = uvPtr[uvOff + 1] as I64 - 128
-					let c = (yPtr[x] as I64 - 16) * 298
-					let o = x << 2
-					dPtr[o] = ClampU8Shift8(c + 409 * v + 128)
-					dPtr[o + 1] = ClampU8Shift8(c - 100 * u - 208 * v + 128)
-					dPtr[o + 2] = ClampU8Shift8(c + 516 * u + 128)
-					dPtr[o + 3] = 255u8
-					x += 1
-				}
-			}
+			Nv12ToRgbaPtr(yPlane.AsPtr(), uvPlane.AsPtr(), dst.AsPtr(), width, height, strideY, strideUv, dstStride)
 		}
 	}
 }

@@ -51,6 +51,7 @@ fun DefaultTfhd() -> Mp4TfhdBox {
 }
 
 /// Overflow-safe checked addition of signed `dts` and signed `ctsOffset` rejecting negative/overflow PTS bombs.
+@Inline
 fun CheckedPtsFromDtsCts(dts: I64, ctsOff: I64, off: I64) -> I64 ! MediaError {
 	if ctsOff > 0 {
 		if dts > MP4_MAX_I64 - ctsOff {
@@ -69,6 +70,7 @@ fun CheckedPtsFromDtsCts(dts: I64, ctsOff: I64, off: I64) -> I64 ! MediaError {
 }
 
 /// Overflow-safe checked addition of non-negative `curDts` and `dur`.
+@Inline
 fun CheckedAddDts(curDts: I64, dur: I64, off: I64) -> I64 ! MediaError {
 	if dur < 0 || curDts > MP4_MAX_I64 - dur {
 		return .Err(ErrAt(.CorruptStream, "MP4 DTS overflows I64", off))

@@ -1,37 +1,51 @@
 //! Container magic-byte sniffing and shared big/little-endian binary helpers.
 
 /// Reads a big-endian `U16` at `off` from `data` (caller ensures `off + 2 <= data.Len()`).
+@Inline
+@NoGC
 fun ReadU16BE(data: Slice[U8], off: I64) -> I64 {
 	((data[off] as I64) << 8) | (data[off + 1] as I64)
 }
 
 /// Reads a little-endian `U16` at `off` from `data` (caller ensures `off + 2 <= data.Len()`).
+@Inline
+@NoGC
 fun ReadU16LE(data: Slice[U8], off: I64) -> I64 {
 	(data[off] as I64) | ((data[off + 1] as I64) << 8)
 }
 
 /// Reads a big-endian `U24` at `off` from `data`.
+@Inline
+@NoGC
 fun ReadU24BE(data: Slice[U8], off: I64) -> I64 {
 	((data[off] as I64) << 16) | ((data[off + 1] as I64) << 8) | (data[off + 2] as I64)
 }
 
 /// Reads a big-endian `U32` at `off` from `data` as non-negative `I64`.
+@Inline
+@NoGC
 fun ReadU32BE(data: Slice[U8], off: I64) -> I64 {
 	((data[off] as I64) << 24) | ((data[off + 1] as I64) << 16) | ((data[off + 2] as I64) << 8) | (data[off + 3] as I64)
 }
 
 /// Reads a little-endian `U32` at `off` from `data` as non-negative `I64`.
+@Inline
+@NoGC
 fun ReadU32LE(data: Slice[U8], off: I64) -> I64 {
 	(data[off] as I64) | ((data[off + 1] as I64) << 8) | ((data[off + 2] as I64) << 16) | ((data[off + 3] as I64) << 24)
 }
 
 /// Reads a big-endian `I32` (signed) at `off` from `data`.
+@Inline
+@NoGC
 fun ReadI32BE(data: Slice[U8], off: I64) -> I64 {
 	let v = ReadU32BE(data, off)
 	if v >= 2147483648 { v - 4294967296 } else { v }
 }
 
 /// Reads a big-endian `U64` at `off` from `data` as `U64`.
+@Inline
+@NoGC
 fun ReadU64BE(data: Slice[U8], off: I64) -> U64 {
 	((data[off] as U64) << 56u64) | ((data[off + 1] as U64) << 48u64) |
 		((data[off + 2] as U64) << 40u64) | ((data[off + 3] as U64) << 32u64) |
@@ -115,6 +129,8 @@ fun PushFourCC(var out: List[U8], tag: String) {
 }
 
 /// Returns `true` if the 4 bytes at `data[off..off+4]` equal ASCII `a, b, c, d`.
+@Inline
+@NoGC
 fun MatchFourCC(data: Slice[U8], off: I64, a: U8, b: U8, c: U8, d: U8) -> Bool {
 	off >= 0 && off + 4 <= data.Len() && data[off] == a && data[off + 1] == b &&
 		data[off + 2] == c && data[off + 3] == d
@@ -187,12 +203,10 @@ pub fun DetectContainerFormat(data: Slice[U8]) -> ?MediaContainerFormat {
 		return .None
 	}
 
-	// MP4 / ISOBMFF: box type `ftyp`, `moov`, `moof`, `mdat`, `styp` at offset 4.
+	// MP4 / ISOBMFF: box type `ftyp`, `moov`, `moof`, `styp` at offset 4.
 	if n >= 8 {
-		if MatchFourCC(data, 4, 0x66u8, 0x74u8, 0x79u8, 0x70u8) ||
-				MatchFourCC(data, 4, 0x73u8, 0x74u8, 0x79u8, 0x70u8) ||
-				MatchFourCC(data, 4, 0x6Du8, 0x6Fu8, 0x6Fu8, 0x76u8) ||
-				MatchFourCC(data, 4, 0x6Du8, 0x6Fu8, 0x6Fu8, 0x66u8) {
+		let tag = ReadU32BE(data, 4)
+		if tag == 0x66747970 || tag == 0x73747970 || tag == 0x6D6F6F76 || tag == 0x6D6F6F66 {
 			return .Some(.Mp4)
 		}
 	}

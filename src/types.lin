@@ -114,6 +114,8 @@ pub struct VideoFrame {
 	pub pts: I64 = 0
 }
 
+@Inline
+@NoGC
 fun CheckedMulPos(a: I64, b: I64) -> ?I64 {
 	if a <= 0 || b <= 0 {
 		return .None
@@ -368,6 +370,7 @@ def VideoFrame {
 	}
 }
 
+@Inline
 fun CloneBytes(s: Slice[U8]) -> List[U8] {
 	let n = s.Len()
 	let out: List[U8] = List[U8].WithCapacity(n)
@@ -377,6 +380,7 @@ fun CloneBytes(s: Slice[U8]) -> List[U8] {
 	out
 }
 
+@Inline
 fun CloneList(src: List[U8]) -> List[U8] {
 	let n = src.Len()
 	let out: List[U8] = List[U8].WithCapacity(n)

@@ -82,38 +82,6 @@ fun NewMp4TrackBuild() -> Mp4TrackBuild {
 	}
 }
 
-fun IsMp4ContainerBox(t0: U8, t1: U8, t2: U8, t3: U8) -> Bool {
-	// moov, trak, mdia, minf, stbl, edts, dinf, moof, traf, mvex, udta
-	if t0 == 0x6Du8 && t1 == 0x6Fu8 && t2 == 0x6Fu8 && (t3 == 0x76u8 || t3 == 0x66u8) {
-		return true
-	}
-	if t0 == 0x74u8 && t1 == 0x72u8 && t2 == 0x61u8 && (t3 == 0x6Bu8 || t3 == 0x66u8) {
-		return true
-	}
-	if t0 == 0x6Du8 && t1 == 0x64u8 && t2 == 0x69u8 && t3 == 0x61u8 {
-		return true
-	}
-	if t0 == 0x6Du8 && t1 == 0x69u8 && t2 == 0x6Eu8 && t3 == 0x66u8 {
-		return true
-	}
-	if t0 == 0x73u8 && t1 == 0x74u8 && t2 == 0x62u8 && t3 == 0x6Cu8 {
-		return true
-	}
-	if t0 == 0x65u8 && t1 == 0x64u8 && t2 == 0x74u8 && t3 == 0x73u8 {
-		return true
-	}
-	if t0 == 0x64u8 && t1 == 0x69u8 && t2 == 0x6Eu8 && t3 == 0x66u8 {
-		return true
-	}
-	if t0 == 0x6Du8 && t1 == 0x76u8 && t2 == 0x65u8 && t3 == 0x78u8 {
-		return true
-	}
-	if t0 == 0x75u8 && t1 == 0x64u8 && t2 == 0x74u8 && t3 == 0x61u8 {
-		return true
-	}
-	false
-}
-
 fun ReadMp4BoxHeader(data: Slice[U8], off: I64, limitEnd: I64) -> struct(I64, I64, I64) ! MediaError {
 	if limitEnd - off < 8 {
 		return .Err(ErrAt(.Truncated, "MP4 box header truncated", off))
@@ -308,10 +276,14 @@ fun ParseMp4Stts(
 	if count > limits.maxPackets {
 		return .Err(ErrAt(.LimitExceeded, "MP4 stts entry count exceeds maxPackets", start))
 	}
+	if count > 0 {
+		tb.sttsCounts.Reserve(count)
+		tb.sttsDeltas.Reserve(count)
+	}
 	var totalSamples: I64 = 0
+	var o = start + 8
 	var i: I64 = 0
 	for i < count {
-		let o = start + 8 + i * 8
 		let sc = ReadU32BE(data, o)
 		if sc > limits.maxPackets - totalSamples {
 			return .Err(ErrAt(.LimitExceeded, "MP4 stts total sample count exceeds maxPackets", o))
@@ -319,6 +291,7 @@ fun ParseMp4Stts(
 		totalSamples += sc
 		tb.sttsCounts.Push(sc)
 		tb.sttsDeltas.Push(ReadU32BE(data, o + 4))
+		o += 8
 		i += 1
 	}
 	.Ok(.())
@@ -345,10 +318,14 @@ fun ParseMp4Ctts(
 	if count > limits.maxPackets {
 		return .Err(ErrAt(.LimitExceeded, "MP4 ctts entry count exceeds maxPackets", start))
 	}
+	if count > 0 {
+		tb.cttsCounts.Reserve(count)
+		tb.cttsOffsets.Reserve(count)
+	}
 	var totalSamples: I64 = 0
+	var o = start + 8
 	var i: I64 = 0
 	for i < count {
-		let o = start + 8 + i * 8
 		let sc = ReadU32BE(data, o)
 		if sc > limits.maxPackets - totalSamples {
 			return .Err(ErrAt(.LimitExceeded, "MP4 ctts total sample count exceeds maxPackets", o))
@@ -368,6 +345,7 @@ fun ParseMp4Ctts(
 			}
 			tb.cttsOffsets.Push(unsignedOff)
 		}
+		o += 8
 		i += 1
 	}
 	.Ok(.())
@@ -390,11 +368,16 @@ fun ParseMp4Stsc(
 	if count > limits.maxPackets {
 		return .Err(ErrAt(.LimitExceeded, "MP4 stsc entry count exceeds maxPackets", start))
 	}
+	if count > 0 {
+		tb.stscFirstChunk.Reserve(count)
+		tb.stscPerChunk.Reserve(count)
+	}
+	var o = start + 8
 	var i: I64 = 0
 	for i < count {
-		let o = start + 8 + i * 12
 		tb.stscFirstChunk.Push(ReadU32BE(data, o))
 		tb.stscPerChunk.Push(ReadU32BE(data, o + 4))
+		o += 12
 		i += 1
 	}
 	.Ok(.())
@@ -421,9 +404,14 @@ fun ParseMp4Stsz(
 		if sampleCount > (end - start - 12) / 4 {
 			return .Err(ErrAt(.Truncated, "MP4 stsz entries exceed box size", start))
 		}
+		if sampleCount > 0 {
+			tb.sampleSizes.Reserve(sampleCount)
+		}
+		var o = start + 12
 		var i: I64 = 0
 		for i < sampleCount {
-			tb.sampleSizes.Push(ReadU32BE(data, start + 12 + i * 4))
+			tb.sampleSizes.Push(ReadU32BE(data, o))
+			o += 4
 			i += 1
 		}
 	}
@@ -449,19 +437,27 @@ fun ParseMp4Stco(
 	if count > limits.maxPackets {
 		return .Err(ErrAt(.LimitExceeded, "MP4 chunk offset count exceeds maxPackets", start))
 	}
+	if count > 0 {
+		tb.chunkOffsets.Reserve(count)
+	}
+	var o = start + 8
 	var i: I64 = 0
-	for i < count {
-		let o = start + 8 + i * entrySize
-		if is64 {
+	if is64 {
+		for i < count {
 			let v = ReadU64BE(data, o)
 			if v > 9223372036854775807u64 {
 				return .Err(ErrAt(.InvalidFormat, "MP4 co64 offset overflows I64", o))
 			}
 			tb.chunkOffsets.Push(v as I64)
-		} else {
-			tb.chunkOffsets.Push(ReadU32BE(data, o))
+			o += 8
+			i += 1
 		}
-		i += 1
+	} else {
+		for i < count {
+			tb.chunkOffsets.Push(ReadU32BE(data, o))
+			o += 4
+			i += 1
+		}
 	}
 	.Ok(.())
 }
@@ -484,9 +480,14 @@ fun ParseMp4Stss(
 		return .Err(ErrAt(.LimitExceeded, "MP4 stss entry count exceeds maxPackets", start))
 	}
 	tb.hasStss = true
+	if count > 0 {
+		tb.syncSamples.Reserve(count)
+	}
+	var o = start + 8
 	var i: I64 = 0
 	for i < count {
-		tb.syncSamples.Push(ReadU32BE(data, start + 8 + i * 4))
+		tb.syncSamples.Push(ReadU32BE(data, o))
+		o += 4
 		i += 1
 	}
 	.Ok(.())
