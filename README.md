@@ -1,6 +1,8 @@
 # media
 
-Pure-Lin, zero-C, Sans-IO multimedia container demuxer/muxer and SIMD pixel pipeline for [Lin](https://github.com/linlang-dev/lin) `>= 0.21.3`.
+English | [简体中文](README.zh-CN.md)
+
+Pure-Lin, zero-C, Sans-IO multimedia container demuxer/muxer and SIMD pixel pipeline for [Lin](https://github.com/linlang-dev/lin) `>= 0.22.0`.
 
 ## Features
 
@@ -19,11 +21,11 @@ Pure-Lin, zero-C, Sans-IO multimedia container demuxer/muxer and SIMD pixel pipe
 
 ## Installation
 
-Add `media` to `lin.toml` (requires Lin `>= 0.21.3`):
+Add `media` to `lin.toml` (requires Lin `>= 0.22.0`):
 
 ```toml
 [dependencies]
-media = { pkg = "lin-community/media", version = ">=0.1.1" }
+"lin-community/media" = "0.1.2"
 ```
 
 ## Quick Start
