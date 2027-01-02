@@ -5,27 +5,27 @@ version = 1
 name = "audio"
 git = "https://github.com/lin-community/audio.git"
 requested = "version:>=0.1.8"
-rev = "ceec1fbd69460cc73abaa3c702928e1ea01f9560"
+rev = "6d4314e3d771a8bff792cf93018d631f77108005"
 pkg = "lin-community/audio"
-version = "0.1.11"
+version = "0.1.12"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "bytes"
 git = "https://github.com/lin-community/bytes.git"
 requested = "version:>=0.3.1"
-rev = "b0865a991579fa8ea768bd3d45bde9497ca2f3fa"
+rev = "bf436ccde73006ebed00090c78f492d3356d4c3d"
 pkg = "lin-community/bytes"
-version = "0.3.8"
+version = "0.3.9"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "gzip"
 git = "https://github.com/lin-community/gzip.git"
 requested = "version:>=0.3.3"
-rev = "80cbb61c094278fee5d8d476a7979c2ed66a965f"
+rev = "85c16619b4c641a76575358cae6939a332ab5ed6"
 pkg = "lin-community/gzip"
-version = "0.3.4"
+version = "0.3.5"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["bytes"]
 
@@ -33,9 +33,9 @@ deps = ["bytes"]
 name = "image"
 git = "https://github.com/lin-community/image.git"
 requested = "version:>=0.2.3"
-rev = "1e5960dbd3d6452c6f25521933c6c1693bf23d63"
+rev = "b9a0e107a0f26284277aeea2faf292b005f9a000"
 pkg = "lin-community/image"
-version = "0.2.6"
+version = "0.2.7"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["gzip"]
 
@@ -43,8 +43,8 @@ deps = ["gzip"]
 name = "mp3"
 git = "https://github.com/lin-community/mp3.git"
 requested = "version:>=0.1.3"
-rev = "3e483a52a81b2f6499624c8fb6c883968acbe422"
+rev = "96f295f78a03c8386324aabdeec5b73dd951059c"
 pkg = "lin-community/mp3"
-version = "0.1.6"
+version = "0.1.7"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["audio"]
