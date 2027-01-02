@@ -21,11 +21,11 @@ Pure-Lin, zero-C, Sans-IO multimedia container demuxer/muxer and SIMD pixel pipe
 
 ## Installation
 
-Add `media` to `lin.toml` (requires Lin `>= 0.22.0-rc.1`):
+Add `media` to `lin.toml` (requires Lin `>= 0.22.0`):
 
 ```toml
 [dependencies]
-"lin-community/media" = "0.1.3"
+"lin-community/media" = "0.1.5"
 ```
 
 ## Quick Start
@@ -61,18 +61,18 @@ fun RoundTrip() -> Unit ! media.MediaError {
 }
 ```
 
-## Performance Baselines (`0.1.2` → `0.1.3`)
+## Performance Baselines (`0.1.5`)
 
-Measured on `Lin 0.22.0-rc.1` (`aarch64-macos`, `lin bench --opt speed --samples 5 --time 300ms .`).
+Measured on `Lin 0.22.0` (`aarch64-macos`, `lin bench --opt speed --time 100ms --samples 3 --compare pre_opt .`).
 
-| Benchmark | Workload | `0.1.2` Median (Throughput) | `0.1.3` Median (Throughput) | Speedup | Allocs/op |
+| Benchmark | Workload | `0.1.5` Median | `vs pre_opt` | Throughput | Allocs/op |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| `BenchRgbaToYuv420p1080p` | `1920x1080` RGBA8888 → YUV420p | `25.5 ms` (`309.7 MB/s`) | **`5.5 ms`** (`±0.1%`, **`1.41 GB/s`**) | **4.64×** | `0 B / 0` |
-| `BenchResizeRgba1080pTo720p` | `1920x1080` → `1280x720` bilinear resize | `31.5 ms` (`111.6 MB/s`) | **`9.6 ms`** (`±1.3%`, **`365.5 MB/s`**) | **3.28×** | `0 B / 0` |
-| `BenchYuv420pToRgba1080p` | `1920x1080` YUV420p → RGBA8888 | `16.9 ms` (`466.8 MB/s`) | **`6.9 ms`** (`±0.2%`, **`1.12 GB/s`**) | **2.45×** | `0 B / 0` |
-| `BenchMp4Demux1000Packets` | 1000-packet synthetic MP4 demux | `377.7 us` (`67.4 MB/s`, `185.6 KB / 2081`) | **`296.1 us`** (`±0.1%`, **`85.9 MB/s`**) | **1.28×** | `152.5 KB / 2034` |
+| `BenchRgbaToYuv420p1080p` | `1920x1080` RGBA8888 → YUV420p | **`6.5 ms`** (`±8.3%`) | `-16.2%` | **`1.19 GB/s`** | `0 B / 0` |
+| `BenchYuv420pToRgba1080p` | `1920x1080` YUV420p → RGBA8888 | **`7.8 ms`** (`±7.2%`) | `-20.1%` | **`1008.3 MB/s`** | `0 B / 0` |
+| `BenchResizeRgba1080pTo720p` | `1920x1080` → `1280x720` bilinear resize | **`11.7 ms`** (`±5.5%`) | `-19.7%` | **`300.1 MB/s`** | `0 B / 0` |
+| `BenchMp4Demux1000Packets` | 1000-packet synthetic MP4 demux | **`353.1 us`** (`±32.7%`) | `-3.3%` | **`72.0 MB/s`** | `152.5 KB / 2034` |
 
-> **Optimization note (`0.1.3`)**: On non-`x86_64` targets (`color_simd_other.lin` / `filter_ops_other.lin`), hoisted `@NoGC` pointer kernels replace `mem.WriteUnaligned` byte-copy loops with alignment-guarded `*U32` stores, inline `simd.F32x4` struct-literal 2×2 chroma-sharing BT.601 color conversion (bias-folded FMA + `Sum()` chroma), and L1-tiled `Array[simd.F32x4, 128]` separable bilinear resize (`mem.Uninit` + fast interior `p0 + 4` addressing); `mp4_boxes.lin` / `mp4_demux.lin` add OOM-safe sample-table `Reserve`, single-tag FourCC dispatch, and hoisted `BuildMp4Packets` invariants — achieving **1.28×–4.64×** speedups across all benchmarks while preserving `0 B / 0` allocations on all pixel pipelines and `max |Δ| <= 1`, `PSNR >= 48 dB` across non-aligned dimensions and strides.
+> **Implementation note (`0.1.5`)**: On non-`x86_64` targets (`color_simd_other.lin` / `color_simd_other_nv12.lin` / `filter_ops_other.lin`), hoisted `@NoGC` pointer kernels use alignment-guarded `*U32` stores, inline `simd.F32x4` struct-literal 2×2 chroma-sharing BT.601 color conversion (bias-folded FMA + `Sum()` chroma), and L1-tiled `Array[simd.F32x4, 128]` separable bilinear resize (`mem.Uninit` + fast interior `p0 + 4` addressing); `mp4_boxes.lin` / `mp4_demux.lin` / `mp4_fmp4.lin` / `mp4_fmp4_mux.lin` maintain OOM-safe sample-table `Reserve`, single-tag FourCC dispatch, and hoisted `BuildMp4Packets` invariants while preserving `0 B / 0` allocations on all pixel pipelines and `max |Δ| <= 1`, `PSNR >= 48 dB` across non-aligned dimensions and strides.
 
 ## Known Limitations
 

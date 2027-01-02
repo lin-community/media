@@ -1,6 +1,6 @@
 [package]
 name = "media"
-version = "0.1.4"
+version = "0.1.5"
 lin = ">=0.22.0"
 entry = "src"
 description = "Pure-Lin Sans-IO media container demuxer/muxer (MP4/fMP4/CENC metadata, WebM, FLV, MPEG-TS, GIF, APNG), SIMD color conversion (YUV420p/NV12/RGBA), and pixel filter pipeline."

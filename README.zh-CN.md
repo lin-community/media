@@ -21,11 +21,11 @@
 
 ## 安装
 
-在 `lin.toml` 中添加依赖（需要 Lin `>= 0.22.0-rc.1`）：
+在 `lin.toml` 中添加依赖（需要 Lin `>= 0.22.0`）：
 
 ```toml
 [dependencies]
-"lin-community/media" = "0.1.3"
+"lin-community/media" = "0.1.5"
 ```
 
 ## 快速上手
@@ -61,18 +61,18 @@ fun RoundTrip() -> Unit ! media.MediaError {
 }
 ```
 
-## 性能基线（`0.1.2` → `0.1.3`）
+## 性能基线（`0.1.5`）
 
-实测环境：`Lin 0.22.0-rc.1`（`aarch64-macos`，`lin bench --opt speed --samples 5 --time 300ms .`）。
+实测环境：`Lin 0.22.0`（`aarch64-macos`，`lin bench --opt speed --time 100ms --samples 3 --compare pre_opt .`）。
 
-| 基准测试 | 负载 | `0.1.2` 中位数（吞吐量） | `0.1.3` 中位数（吞吐量） | 提速比 | Allocs/op |
+| 基准测试 | 负载 | `0.1.5` 中位数 | `vs pre_opt` | 吞吐量 | Allocs/op |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| `BenchRgbaToYuv420p1080p` | `1920x1080` RGBA8888 → YUV420p | `25.5 ms`（`309.7 MB/s`） | **`5.5 ms`**（`±0.1%`，**`1.41 GB/s`**） | **4.64×** | `0 B / 0` |
-| `BenchResizeRgba1080pTo720p` | `1920x1080` → `1280x720` 双线性缩放 | `31.5 ms`（`111.6 MB/s`） | **`9.6 ms`**（`±1.3%`，**`365.5 MB/s`**） | **3.28×** | `0 B / 0` |
-| `BenchYuv420pToRgba1080p` | `1920x1080` YUV420p → RGBA8888 | `16.9 ms`（`466.8 MB/s`） | **`6.9 ms`**（`±0.2%`，**`1.12 GB/s`**） | **2.45×** | `0 B / 0` |
-| `BenchMp4Demux1000Packets` | 1000 包合成 MP4 完整解复用 | `377.7 us`（`67.4 MB/s`，`185.6 KB / 2081`） | **`296.1 us`**（`±0.1%`，**`85.9 MB/s`**） | **1.28×** | `152.5 KB / 2034` |
+| `BenchRgbaToYuv420p1080p` | `1920x1080` RGBA8888 → YUV420p | **`6.5 ms`**（`±8.3%`） | `-16.2%` | **`1.19 GB/s`** | `0 B / 0` |
+| `BenchYuv420pToRgba1080p` | `1920x1080` YUV420p → RGBA8888 | **`7.8 ms`**（`±7.2%`） | `-20.1%` | **`1008.3 MB/s`** | `0 B / 0` |
+| `BenchResizeRgba1080pTo720p` | `1920x1080` → `1280x720` 双线性缩放 | **`11.7 ms`**（`±5.5%`） | `-19.7%` | **`300.1 MB/s`** | `0 B / 0` |
+| `BenchMp4Demux1000Packets` | 1000 包合成 MP4 完整解复用 | **`353.1 us`**（`±32.7%`） | `-3.3%` | **`72.0 MB/s`** | `152.5 KB / 2034` |
 
-> **优化说明（`0.1.3`）**：非 `x86_64` 目标（`color_simd_other.lin` / `filter_ops_other.lin`）将核心循环提升为独立 `@NoGC` 指针内核，以对齐保护 `*U32` 写入替代 `mem.WriteUnaligned` 逐字节拷贝，采用内联 `simd.F32x4` 字面量 2×2 色度共享 BT.601 色彩转换（偏置折叠 FMA + `Sum()` 色度）及 L1 分块 `Array[simd.F32x4, 128]` 可分离双线性缩放（`mem.Uninit` + 内区 `p0 + 4` 快速寻址）；`mp4_boxes.lin` / `mp4_demux.lin` 增加防 OOM 样本表 `Reserve`、单 FourCC 整型分派与 `BuildMp4Packets` 循环不变量外提，实现全项 **1.28×–4.64×** 提速，所有像素管线维持 **0 堆分配/op** 且非对齐维度/步长对拍满足 `max |Δ| <= 1`、`PSNR >= 48 dB`。
+> **实现说明（`0.1.5`）**：非 `x86_64` 目标（`color_simd_other.lin` / `color_simd_other_nv12.lin` / `filter_ops_other.lin`）将核心循环提升为独立 `@NoGC` 指针内核，以对齐保护 `*U32` 写入、内联 `simd.F32x4` 字面量 2×2 色度共享 BT.601 色彩转换（偏置折叠 FMA + `Sum()` 色度）及 L1 分块 `Array[simd.F32x4, 128]` 可分离双线性缩放（`mem.Uninit` + 内区 `p0 + 4` 快速寻址）运行；`mp4_boxes.lin` / `mp4_demux.lin` / `mp4_fmp4.lin` / `mp4_fmp4_mux.lin` 保持防 OOM 样本表 `Reserve`、单 FourCC 整型分派与 `BuildMp4Packets` 循环不变量外提，所有像素管线维持 **0 堆分配/op** 且非对齐维度/步长对拍满足 `max |Δ| <= 1`、`PSNR >= 48 dB`。
 
 ## 已知限制（Known Limitations）
 
